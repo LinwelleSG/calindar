@@ -8,6 +8,8 @@ ENV/
 
 # Environment & Secrets
 .env
+.env*.local
+.vercel/
 
 # Database & Instance
 instance/
