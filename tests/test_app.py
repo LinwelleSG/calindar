@@ -281,6 +281,12 @@ class CalindarTestCase(unittest.TestCase):
         self.assertEqual(vc.get('/api/auth/me').status_code, 200)
         self.assertEqual(vc.get('/health').status_code, 200)
 
+        from config import _sanitize_postgres_uri
+        cleaned = _sanitize_postgres_uri(
+            'postgres://u:p@pooler.supabase.com:6543/postgres?sslmode=require&supa=base-pooler.x&pgbouncer=true'
+        )
+        self.assertEqual(cleaned, 'postgresql://u:p@pooler.supabase.com:6543/postgres?sslmode=require')
+
 
 if __name__ == '__main__':
     unittest.main()

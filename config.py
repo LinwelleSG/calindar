@@ -3,6 +3,7 @@ import os
 import secrets
 import tempfile
 from datetime import timedelta
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 from dotenv import load_dotenv
 
 load_dotenv()
@@ -90,11 +91,33 @@ def _load_or_create_secret_key() -> str:
     return generated
 
 
+_UNSUPPORTED_PSYCOPG2_PARAMS = {
+    'supa',
+    'pgbouncer',
+    'schema',
+    'connection_limit',
+    'pool_timeout',
+    'statement_cache_size',
+}
+
+
+def _sanitize_postgres_uri(uri: str) -> str:
+    normalized = uri.replace('postgres://', 'postgresql://', 1) if uri.startswith('postgres://') else uri
+    parts = urlsplit(normalized)
+    if not parts.query:
+        return normalized
+    clean_pairs = [
+        (k, v) for k, v in parse_qsl(parts.query, keep_blank_values=True)
+        if k.lower() not in _UNSUPPORTED_PSYCOPG2_PARAMS
+    ]
+    return urlunsplit((parts.scheme, parts.netloc, parts.path, urlencode(clean_pairs), parts.fragment))
+
+
 def _resolve_database_uri() -> str:
     raw = _raw_external_db_url()
     if raw:
-        if raw.startswith('postgres://'):
-            return raw.replace('postgres://', 'postgresql://', 1)
+        if raw.startswith(('postgres://', 'postgresql://')):
+            return _sanitize_postgres_uri(raw)
         if raw.startswith('sqlite:///') and not raw.startswith('sqlite:////'):
             rel_name = raw[len('sqlite:///'):]
             if not os.path.isabs(rel_name):
