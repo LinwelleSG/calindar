@@ -9,3 +9,4 @@ instance
 tests
 Dockerfile
 .dockerignore
+docs
