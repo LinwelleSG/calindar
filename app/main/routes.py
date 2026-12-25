@@ -8,7 +8,8 @@ from app.models import db, normalize_share_code
 @main_bp.route('/')
 def index():
     enable_demo = bool(current_app.config.get('ENABLE_DEMO_MODE', False))
-    return render_template('index.html', enable_demo=enable_demo)
+    realtime_mode = current_app.config.get('REALTIME_MODE', 'socketio')
+    return render_template('index.html', enable_demo=enable_demo, realtime_mode=realtime_mode)
 
 
 @main_bp.route('/join/<share_code>')

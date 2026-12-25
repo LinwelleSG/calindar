@@ -199,6 +199,8 @@
             this.searchQuery = '';
 
             this.socket = null;
+            this.pollSyncTimer = null;
+            this.realtimeMode = document.body?.dataset?.realtime || 'socketio';
             this.reminderTimer = null;
             this.confirmResolver = null;
             this.usernameCheckTimer = null;
@@ -327,7 +329,8 @@
                 const online = navigator.onLine;
                 const banner = document.getElementById('offlineBanner');
                 if (banner) banner.hidden = online;
-                this.updateSyncBadge(online && Boolean(this.socket?.connected));
+                const isLive = online && (this.realtimeMode === 'polling' || Boolean(this.socket?.connected));
+                this.updateSyncBadge(isLive);
                 if (online && this.user) {
                     try {
                         await this.refreshAllData();
@@ -484,6 +487,7 @@
             document.getElementById('workspaceView').hidden = true;
             document.getElementById('authView').hidden = false;
             this.stopReminderEngine();
+            this.stopPollingSync();
             if (this.socket) {
                 this.socket.disconnect();
                 this.socket = null;
@@ -701,8 +705,38 @@
             }
         }
 
+        startPollingSync() {
+            this.stopPollingSync();
+            this.updateSyncBadge(navigator.onLine);
+
+            this.pollSyncTimer = setInterval(() => {
+                if (!this.user || !navigator.onLine || document.visibilityState !== 'visible') return;
+                if (document.querySelector('.modal-backdrop:not([hidden])')) return;
+                this.refreshAllData().catch(() => {});
+            }, 10000);
+
+            if (!this._visibilitySyncBound) {
+                this._visibilitySyncBound = true;
+                document.addEventListener('visibilitychange', () => {
+                    if (document.visibilityState === 'visible' && this.user && navigator.onLine && this.realtimeMode === 'polling') {
+                        this.refreshAllData().catch(() => {});
+                    }
+                });
+            }
+        }
+
+        stopPollingSync() {
+            if (this.pollSyncTimer) {
+                clearInterval(this.pollSyncTimer);
+                this.pollSyncTimer = null;
+            }
+        }
+
         connectSocket() {
-            if (typeof io === 'undefined') return;
+            if (this.realtimeMode === 'polling' || typeof io === 'undefined') {
+                this.startPollingSync();
+                return;
+            }
             if (this.socket) {
                 this.socket.disconnect();
             }

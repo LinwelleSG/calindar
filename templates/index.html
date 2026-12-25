@@ -25,7 +25,7 @@
     <link href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.5.1/css/all.min.css" rel="stylesheet">
     <link href="{{ url_for('static', filename='css/style.css') | cache_bust }}" rel="stylesheet">
 </head>
-<body>
+<body data-realtime="{{ realtime_mode | default('socketio') }}">
     <!-- Toast Container -->
     <div id="toastContainer" class="toast-container" aria-live="polite"></div>
 
@@ -803,7 +803,9 @@
         </div>
     </div>
 
+    {% if realtime_mode != 'polling' %}
     <script defer src="https://cdnjs.cloudflare.com/ajax/libs/socket.io/4.7.5/socket.io.min.js"></script>
+    {% endif %}
     <script defer src="{{ url_for('static', filename='js/app.js') | cache_bust }}"></script>
 </body>
 </html>

@@ -7,7 +7,7 @@ from flask_socketio import SocketIO
 from sqlalchemy import event
 from sqlalchemy.engine import Engine
 from werkzeug.middleware.proxy_fix import ProxyFix
-from config import config
+from config import BASE_DIR, config
 
 # Ensure accurate MIME types across Windows & minimal container registries
 # (Windows Registry often maps .js to text/plain, which browsers block under X-Content-Type-Options: nosniff)
@@ -38,7 +38,11 @@ def _configure_sqlite_connection(dbapi_connection, _connection_record):
 
 
 def create_app(config_name: str | None = None) -> Flask:
-    app = Flask(__name__, static_folder='../static', template_folder='../templates')
+    app = Flask(
+        __name__,
+        static_folder=os.path.join(BASE_DIR, 'static'),
+        template_folder=os.path.join(BASE_DIR, 'templates'),
+    )
 
     resolved_config = config_name or os.environ.get('FLASK_ENV', 'default')
     if resolved_config not in config:

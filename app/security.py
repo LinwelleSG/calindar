@@ -73,15 +73,18 @@ def verify_same_origin_for_mutations():
 
     origin = request.headers.get('Origin')
     referer = request.headers.get('Referer')
-    target_host = request.host
+    allowed_hosts = {request.host.split(',')[0].strip()}
+    fwd_host = request.headers.get('X-Forwarded-Host', '').split(',')[0].strip()
+    if fwd_host:
+        allowed_hosts.add(fwd_host)
 
     if origin:
         parsed = urlparse(origin)
-        if parsed.netloc and parsed.netloc != target_host:
+        if parsed.netloc and parsed.netloc not in allowed_hosts:
             return jsonify({'error': 'Cross-origin request blocked'}), 403
     elif referer:
         parsed = urlparse(referer)
-        if parsed.netloc and parsed.netloc != target_host:
+        if parsed.netloc and parsed.netloc not in allowed_hosts:
             return jsonify({'error': 'Cross-origin referer blocked'}), 403
 
     return None

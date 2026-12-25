@@ -21,6 +21,8 @@ A lightweight, installable Progressive Web App (PWA) for shared partner calendar
 
 ```text
 calindar/
+├── api/
+│   └── index.py               # Vercel Serverless Python WSGI entrypoint
 ├── app/
 │   ├── __init__.py            # Flask + SQLAlchemy (WAL) + Socket.IO + ProxyFix factory
 │   ├── models.py              # User, Calendar, UserCalendar, Event, SharedNote
@@ -97,3 +99,10 @@ docker run -d \
   -v calindar_data:/srv/calindar/instance \
   calindar
 ```
+
+### Option C: Vercel (Serverless)
+
+`vercel.json` and `api/index.py` are pre-configured for zero-step GitHub deployments on Vercel:
+1. Import the repository on Vercel (deployed automatically via `vercel.json`).
+2. For permanent data persistence across serverless cold starts, attach a PostgreSQL database (Vercel Postgres / Neon / Supabase) in your Vercel Project Settings — `POSTGRES_URL` or `DATABASE_URL` is detected automatically, and `SECRET_KEY` can be set in Environment Variables.
+

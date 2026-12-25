@@ -268,6 +268,19 @@ class CalindarTestCase(unittest.TestCase):
         notes = self.alex.get('/api/notes').get_json()
         self.assertEqual(len(notes), 3)
 
+    def test_vercel_serverless_entrypoint(self):
+        import api.index as vercel_entry
+        vc = vercel_entry.app.test_client()
+        self.assertEqual(vc.get('/').status_code, 200)
+        self.assertEqual(vc.get('/manifest.json').status_code, 200)
+        with vc.get('/sw.js') as sw_res:
+            self.assertEqual(sw_res.status_code, 200)
+        with vc.get('/static/js/app.js') as js_res:
+            self.assertEqual(js_res.status_code, 200)
+            self.assertIn('javascript', js_res.headers['Content-Type'])
+        self.assertEqual(vc.get('/api/auth/me').status_code, 200)
+        self.assertEqual(vc.get('/health').status_code, 200)
+
 
 if __name__ == '__main__':
     unittest.main()
