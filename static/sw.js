@@ -1,5 +1,5 @@
-const SHELL_CACHE = 'calindar-shell-v6';
-const RUNTIME_CACHE = 'calindar-runtime-v6';
+const SHELL_CACHE = 'calindar-shell-v7';
+const RUNTIME_CACHE = 'calindar-runtime-v7';
 
 const PRECACHE_URLS = [
     '/',
@@ -97,6 +97,52 @@ async function staleWhileRevalidate(cacheName, request) {
     return cached || fetchPromise;
 }
 
+// Background & Lock-Screen Encrypted Web Push Delivery
+self.addEventListener('push', (event) => {
+    let payload = {};
+    if (event.data) {
+        try {
+            payload = event.data.json();
+        } catch {
+            payload = {
+                title: '🔔 Calindar Reminder',
+                body: event.data.text(),
+            };
+        }
+    }
+
+    const title = payload.title || '🔔 Calindar Reminder';
+    const options = {
+        body: payload.body || 'You have an upcoming shared reminder.',
+        icon: '/static/icons/icon-192x192.png',
+        badge: '/static/icons/icon-192x192.png',
+        tag: payload.tag || 'calindar-reminder',
+        renotify: true,
+        requireInteraction: true,
+        vibrate: [220, 100, 220, 100, 260],
+        data: {
+            url: payload.url || '/',
+            dispatch_key: payload.dispatch_key || '',
+            event_id: payload.event_id || null,
+            note_id: payload.note_id || null,
+        },
+    };
+
+    event.waitUntil(
+        Promise.all([
+            self.registration.showNotification(title, options),
+            self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then((clients) => {
+                for (const client of clients) {
+                    client.postMessage({
+                        type: 'PUSH_RECEIVED',
+                        payload,
+                    });
+                }
+            }),
+        ])
+    );
+});
+
 self.addEventListener('message', (event) => {
     const data = event.data || {};
     if (data.type === 'SKIP_WAITING') {
@@ -107,7 +153,9 @@ self.addEventListener('message', (event) => {
                 body: data.body || '',
                 icon: '/static/icons/icon-192x192.png',
                 badge: '/static/icons/icon-192x192.png',
-                vibrate: [160, 80, 160],
+                vibrate: [220, 100, 220],
+                renotify: true,
+                requireInteraction: true,
                 tag: data.tag || 'calindar-reminder',
                 data: { url: '/' },
             })
@@ -117,12 +165,13 @@ self.addEventListener('message', (event) => {
 
 self.addEventListener('notificationclick', (event) => {
     event.notification.close();
+    const targetUrl = (event.notification.data && event.notification.data.url) || '/';
     event.waitUntil(
         self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then((clientList) => {
             for (const client of clientList) {
                 if ('focus' in client) return client.focus();
             }
-            if (self.clients.openWindow) return self.clients.openWindow('/');
+            if (self.clients.openWindow) return self.clients.openWindow(targetUrl);
         })
     );
 });

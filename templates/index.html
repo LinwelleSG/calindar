@@ -326,6 +326,10 @@
                         <button type="button" id="toggleRightPanelBtn" class="icon-btn tablet-only-btn" title="Reminders &amp; day details">
                             <i class="fa-solid fa-list-check"></i>
                         </button>
+
+                        <button type="button" id="mobileBellBtn" class="icon-btn mobile-only" title="Phone &amp; device reminder alerts" aria-label="Reminder alert settings">
+                            <i class="fa-regular fa-bell"></i>
+                        </button>
                     </div>
                 </header>
 
@@ -342,6 +346,23 @@
                     <div id="syncStatusBadge" class="sync-badge" title="Real-time WebSocket connection">
                         <span class="status-dot live"></span>
                         <span id="syncStatusText">Live</span>
+                    </div>
+                </div>
+
+                <!-- Phone & Lock-Screen Push Activation Banner -->
+                <div id="pushPromptBanner" class="push-prompt-banner" hidden>
+                    <div class="push-prompt-copy">
+                        <span class="push-prompt-icon"><i class="fa-solid fa-bell"></i></span>
+                        <div>
+                            <strong id="pushPromptTitle">Enable Phone &amp; Lock-Screen Reminder Alerts</strong>
+                            <span id="pushPromptDesc">Turn on push alerts so your phone notifies you at the exact Reminder Alert time — even when locked.</span>
+                        </div>
+                    </div>
+                    <div class="push-prompt-actions">
+                        <button type="button" id="pushPromptActionBtn" class="btn btn-primary btn-sm">Enable Alerts</button>
+                        <button type="button" id="pushPromptDismissBtn" class="icon-btn-sm" aria-label="Dismiss alert prompt">
+                            <i class="fa-solid fa-xmark"></i>
+                        </button>
                     </div>
                 </div>
 
@@ -665,14 +686,18 @@
                     <div class="field">
                         <label for="eventReminderSelect">Reminder Alert</label>
                         <select id="eventReminderSelect">
-                            <option value="0">No reminder</option>
+                            <option value="-1">No reminder</option>
+                            <option value="0">At time of event</option>
+                            <option value="1">1 minute before</option>
                             <option value="5">5 minutes before</option>
+                            <option value="10">10 minutes before</option>
                             <option value="15" selected>15 minutes before</option>
                             <option value="30">30 minutes before</option>
                             <option value="60">1 hour before</option>
                             <option value="120">2 hours before</option>
                             <option value="1440">1 day before</option>
                         </select>
+                        <div id="reminderPreviewHint" class="field-hint reminder-preview-hint"></div>
                     </div>
                 </div>
 
@@ -748,6 +773,38 @@
         </div>
     </div>
 
+    <!-- Reminder Alerts & Phone Push Settings Modal -->
+    <div id="notifModal" class="modal-backdrop" hidden>
+        <div class="modal-card modal-card-sm" role="dialog" aria-modal="true" aria-labelledby="notifModalTitle">
+            <div class="sheet-grabber" aria-hidden="true"></div>
+            <div class="modal-head">
+                <h3 id="notifModalTitle">Reminder Alerts</h3>
+                <button type="button" class="icon-btn modal-close-btn" data-close="notifModal">
+                    <i class="fa-solid fa-xmark"></i>
+                </button>
+            </div>
+            <div class="modal-body">
+                <div id="notifStatusBox" class="notif-status-box">
+                    <span id="notifStatusBadge" class="notif-status-pill">Checking...</span>
+                    <p id="notifStatusDesc" class="modal-lead"></p>
+                </div>
+                <div id="notifIosHint" class="notif-ios-hint" hidden>
+                    <strong>iPhone &amp; iPad Note:</strong> Apple requires adding Calindar to your Home Screen (<em>Safari Share → Add to Home Screen</em>) to deliver lock-screen push notifications.
+                </div>
+                <div class="notif-modal-actions">
+                    <button type="button" id="notifModalToggleBtn" class="btn btn-primary btn-block">
+                        <i class="fa-solid fa-bell"></i>
+                        <span>Enable Alerts on This Device</span>
+                    </button>
+                    <button type="button" id="sendTestPushBtn" class="btn btn-subtle btn-block">
+                        <i class="fa-regular fa-paper-plane"></i>
+                        <span>Send Test Alert to My Phone</span>
+                    </button>
+                </div>
+            </div>
+        </div>
+    </div>
+
     <!-- iOS / iPadOS Add to Home Screen Guide Modal -->
     <div id="iosInstallModal" class="modal-backdrop" hidden>
         <div class="modal-card modal-card-sm" role="dialog" aria-modal="true" aria-labelledby="iosInstallTitle">
@@ -759,7 +816,7 @@
                 </button>
             </div>
             <div class="modal-body">
-                <p class="modal-lead">Add Calindar to your Home Screen for a full-screen app experience and offline schedule access:</p>
+                <p class="modal-lead">Add Calindar to your Home Screen to unlock lock-screen reminder notifications, full-screen app mode, and offline schedule access:</p>
                 <ol class="ios-steps">
                     <li>Tap the <strong>Share</strong> button <i class="fa-solid fa-arrow-up-from-bracket"></i> in Safari's toolbar.</li>
                     <li>Scroll down and tap <strong>Add to Home Screen</strong> <i class="fa-regular fa-square-plus"></i>.</li>

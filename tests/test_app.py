@@ -372,6 +372,185 @@ class CalindarTestCase(unittest.TestCase):
         )
         self.assertEqual(cleaned, 'postgresql://u:p@pooler.supabase.com:6543/postgres?sslmode=require')
 
+        # Verify Vercel Queue consumer entrypoint imports cleanly without pydantic
+        import api.queue_reminders as queue_entry
+        self.assertIsNotNone(queue_entry.app)
+
+    def test_web_push_subscription_timezone_and_exact_reminder_alerts(self):
+        import json
+        from datetime import datetime, timedelta
+        from app.models import Event, SharedNote, utcnow_naive
+        from app.push_service import (
+            local_to_utc_naive,
+            next_event_occurrence,
+            process_queue_message,
+            sweep_due_and_upcoming_reminders,
+        )
+
+        delivered_pushes = []
+
+        def fake_webpush_sender(sub_info, encoded_data, priv_key, claim_email):
+            delivered_pushes.append({
+                'endpoint': sub_info['endpoint'],
+                'payload': json.loads(encoded_data),
+                'claim': claim_email,
+            })
+
+        self.app.config['WEBPUSH_SENDER'] = fake_webpush_sender
+
+        self._register(self.maya, 'maya', 'pass1234', 'Maya')
+        self._register(self.alex, 'alex', 'pass1234', 'Alex')
+
+        vapid_res = self.maya.get('/api/push/vapid-public-key')
+        self.assertEqual(vapid_res.status_code, 200)
+        self.assertTrue(len(vapid_res.get_json()['public_key']) > 40)
+
+        # Subscribe both Maya's phone and Alex's phone
+        sub_maya = self.maya.post('/api/push/subscribe', json={
+            'subscription': {
+                'endpoint': 'https://fcm.googleapis.com/fcm/send/maya-phone-1',
+                'keys': {'p256dh': 'maya_p256dh_key', 'auth': 'maya_auth_secret'},
+            }
+        })
+        self.assertEqual(sub_maya.status_code, 201)
+        self.assertEqual(sub_maya.get_json()['subscribed_devices'], 1)
+
+        sub_alex = self.alex.post('/api/push/subscribe', json={
+            'subscription': {
+                'endpoint': 'https://web.push.apple.com/alex-iphone-1',
+                'keys': {'p256dh': 'alex_p256dh_key', 'auth': 'alex_auth_secret'},
+            }
+        })
+        self.assertEqual(sub_alex.status_code, 201)
+
+        # Verify 1-tap Test Alert endpoint
+        test_res = self.maya.post('/api/push/test')
+        self.assertEqual(test_res.status_code, 200)
+        self.assertEqual(len(delivered_pushes), 1)
+        self.assertEqual(delivered_pushes[0]['endpoint'], 'https://fcm.googleapis.com/fcm/send/maya-phone-1')
+        self.assertIn('Test Alert', delivered_pushes[0]['payload']['title'])
+        delivered_pushes.clear()
+
+        # Create shared calendar & join partner
+        cal = self.maya.post('/api/calendars', json={'name': 'Maya & Alex'}).get_json()
+        cal_id = cal['id']
+        self.alex.post('/api/calendars/join', json={'share_code': cal['share_code']})
+
+        # Simulate user in UTC+8 (JS Date.getTimezoneOffset() == -480)
+        tz_off = -480
+        now_utc = utcnow_naive().replace(second=0, microsecond=0)
+        now_local_utc8 = now_utc - timedelta(minutes=tz_off)  # UTC + 8 hours
+
+        # 1. Event with "No reminder" (-1) must NOT compute an occurrence trigger or send push
+        no_rem_start = (now_local_utc8 + timedelta(minutes=5)).strftime('%Y-%m-%dT%H:%M:%S')
+        no_rem_end = (now_local_utc8 + timedelta(minutes=65)).strftime('%Y-%m-%dT%H:%M:%S')
+        ev_none_res = self.maya.post('/api/events', json={
+            'calendar_id': cal_id,
+            'title': 'Quiet Reading',
+            'start_time': no_rem_start,
+            'end_time': no_rem_end,
+            'reminder_minutes': -1,
+            'tz_offset_minutes': tz_off,
+        })
+        self.assertEqual(ev_none_res.status_code, 201)
+        ev_none_obj = db.session.get(Event, ev_none_res.get_json()['id'])
+        self.assertIsNone(next_event_occurrence(ev_none_obj, now_utc=now_utc))
+        self.assertEqual(len(delivered_pushes), 0)
+
+        # 2. Event starting in 30m locally (UTC+8) with 15m Reminder Alert:
+        #    Verify exact UTC trigger = now_utc + 15m (NOT shifted by 8 hours!)
+        future_start_local = now_local_utc8 + timedelta(minutes=30)
+        future_end_local = future_start_local + timedelta(hours=1)
+        ev_15_res = self.maya.post('/api/events', json={
+            'calendar_id': cal_id,
+            'title': 'Anniversary Dinner',
+            'location': 'Osteria',
+            'start_time': future_start_local.strftime('%Y-%m-%dT%H:%M:%S'),
+            'end_time': future_end_local.strftime('%Y-%m-%dT%H:%M:%S'),
+            'reminder_minutes': 15,
+            'tz_offset_minutes': tz_off,
+        })
+        self.assertEqual(ev_15_res.status_code, 201)
+        ev_15_id = ev_15_res.get_json()['id']
+        ev_15_obj = db.session.get(Event, ev_15_id)
+        occ_local, occ_utc, trig_utc = next_event_occurrence(ev_15_obj, now_utc=now_utc)
+        self.assertEqual(occ_utc, local_to_utc_naive(future_start_local, tz_off))
+        self.assertEqual(trig_utc, now_utc + timedelta(minutes=15))
+        # Not due yet -> 0 pushes
+        self.assertEqual(len(delivered_pushes), 0)
+
+        # User edits Reminder Alert from 15 minutes before -> 5 minutes before:
+        upd_res = self.maya.put(f'/api/events/{ev_15_id}', json={'reminder_minutes': 5})
+        self.assertEqual(upd_res.status_code, 200)
+
+        # An older queued message for reminder_minutes=15 is safely ignored because reminder changed to 5
+        stale_sent = process_queue_message({
+            'kind': 'event',
+            'event_id': ev_15_id,
+            'occ_start': future_start_local.strftime('%Y-%m-%dT%H:%M:%S'),
+            'reminder_minutes': 15,
+        }, self.app)
+        self.assertEqual(stale_sent, 0)
+        self.assertEqual(len(delivered_pushes), 0)
+
+        # When the 5-minute queue message fires, BOTH partners' phones receive the push!
+        valid_msg = {
+            'kind': 'event',
+            'event_id': ev_15_id,
+            'occ_start': future_start_local.strftime('%Y-%m-%dT%H:%M:%S'),
+            'reminder_minutes': 5,
+        }
+        sent_count = process_queue_message(valid_msg, self.app)
+        self.assertEqual(sent_count, 2)
+        self.assertEqual(len(delivered_pushes), 2)
+        recipients = {p['endpoint'] for p in delivered_pushes}
+        self.assertIn('https://fcm.googleapis.com/fcm/send/maya-phone-1', recipients)
+        self.assertIn('https://web.push.apple.com/alex-iphone-1', recipients)
+        self.assertIn('Anniversary Dinner', delivered_pushes[0]['payload']['title'])
+
+        # Duplicate redelivery of the exact same queue message is suppressed by ReminderDispatchLog
+        dup_sent = process_queue_message(valid_msg, self.app)
+        self.assertEqual(dup_sent, 0)
+        self.assertEqual(len(delivered_pushes), 2)
+        delivered_pushes.clear()
+
+        # 3. Event with "At time of event" (reminder_minutes = 0) starting right now dispatches immediately!
+        now_start_str = (now_local_utc8 + timedelta(seconds=1)).strftime('%Y-%m-%dT%H:%M:%S')
+        now_end_str = (now_local_utc8 + timedelta(hours=1)).strftime('%Y-%m-%dT%H:%M:%S')
+        ev_zero_res = self.alex.post('/api/events', json={
+            'calendar_id': cal_id,
+            'title': 'Call Each Other',
+            'start_time': now_start_str,
+            'end_time': now_end_str,
+            'reminder_minutes': 0,
+            'tz_offset_minutes': tz_off,
+        })
+        self.assertEqual(ev_zero_res.status_code, 201)
+        self.assertEqual(len(delivered_pushes), 2)
+        self.assertIn('Call Each Other', delivered_pushes[0]['payload']['title'])
+        delivered_pushes.clear()
+
+        # 4. Timed Shared Reminder (SharedNote) in UTC+8 dispatches to both partners via sweep/queue
+        due_now_str = now_local_utc8.strftime('%Y-%m-%dT%H:%M:%S')
+        note_res = self.maya.post(f'/api/calendars/{cal_id}/notes', json={
+            'text': 'Pick up anniversary cake',
+            'due_at': due_now_str,
+            'tz_offset_minutes': tz_off,
+        })
+        self.assertEqual(note_res.status_code, 201)
+        self.assertIsNotNone(db.session.get(SharedNote, note_res.get_json()['id']))
+        # Immediate due window fired on create; sweep won't duplicate it
+        self.assertEqual(len(delivered_pushes), 2)
+        self.assertIn('Pick up anniversary cake', delivered_pushes[0]['payload']['body'])
+        self.assertEqual(sweep_due_and_upcoming_reminders(self.app), 0)
+
+        # Unsubscribe Maya's device
+        unsub = self.maya.post('/api/push/unsubscribe', json={
+            'endpoint': 'https://fcm.googleapis.com/fcm/send/maya-phone-1',
+        })
+        self.assertEqual(unsub.status_code, 200)
+        self.assertEqual(self.maya.get('/api/push/status').get_json()['subscribed_devices'], 0)
+
 
 if __name__ == '__main__':
     unittest.main()

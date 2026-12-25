@@ -1,6 +1,7 @@
 from datetime import datetime, timezone
 import secrets
 from flask_sqlalchemy import SQLAlchemy
+from sqlalchemy import inspect, text
 from werkzeug.security import generate_password_hash, check_password_hash
 
 db = SQLAlchemy()
@@ -28,6 +29,30 @@ def format_share_code(code: str) -> str:
     return clean
 
 
+def ensure_schema_ready(database: SQLAlchemy) -> None:
+    """Create missing tables and safely add new columns to existing deployments."""
+    database.create_all()
+    try:
+        inspector = inspect(database.engine)
+        table_names = set(inspector.get_table_names())
+
+        if 'events' in table_names:
+            ev_cols = {c['name'] for c in inspector.get_columns('events')}
+            if 'tz_offset_minutes' not in ev_cols:
+                with database.engine.begin() as conn:
+                    conn.execute(text('ALTER TABLE events ADD COLUMN tz_offset_minutes INTEGER NOT NULL DEFAULT 0'))
+                    # Legacy rows used 0 for "No reminder"; migrate them to -1 so 0 means "At time of event"
+                    conn.execute(text('UPDATE events SET reminder_minutes = -1 WHERE reminder_minutes = 0'))
+
+        if 'shared_notes' in table_names:
+            note_cols = {c['name'] for c in inspector.get_columns('shared_notes')}
+            if 'tz_offset_minutes' not in note_cols:
+                with database.engine.begin() as conn:
+                    conn.execute(text('ALTER TABLE shared_notes ADD COLUMN tz_offset_minutes INTEGER NOT NULL DEFAULT 0'))
+    except Exception:
+        pass
+
+
 class User(db.Model):
     __tablename__ = 'users'
 
@@ -41,6 +66,12 @@ class User(db.Model):
 
     memberships = db.relationship(
         'UserCalendar',
+        back_populates='user',
+        cascade='all, delete-orphan',
+        lazy='select',
+    )
+    push_subscriptions = db.relationship(
+        'PushSubscription',
         back_populates='user',
         cascade='all, delete-orphan',
         lazy='select',
@@ -188,7 +219,10 @@ class Event(db.Model):
 
     recurrence = db.Column(db.String(20), nullable=False, default='none')
     recurrence_until = db.Column(db.DateTime, nullable=True)
+    # -1 = No reminder, 0 = At time of event, >0 = N minutes before start_time
     reminder_minutes = db.Column(db.Integer, nullable=False, default=15)
+    # JS Date.getTimezoneOffset() in minutes (UTC = local + tz_offset_minutes; e.g. UTC+8 is -480)
+    tz_offset_minutes = db.Column(db.Integer, nullable=False, default=0)
 
     created_at = db.Column(db.DateTime, nullable=False, default=utcnow_naive)
     updated_at = db.Column(db.DateTime, nullable=False, default=utcnow_naive, onupdate=utcnow_naive)
@@ -214,6 +248,7 @@ class Event(db.Model):
             'recurrence': self.recurrence or 'none',
             'recurrence_until': self.recurrence_until.strftime('%Y-%m-%dT%H:%M:%S') if self.recurrence_until else None,
             'reminder_minutes': self.reminder_minutes,
+            'tz_offset_minutes': self.tz_offset_minutes or 0,
             'creator': self.creator.to_public_dict() if self.creator else None,
             'created_at': self.created_at.isoformat() + 'Z',
             'updated_at': self.updated_at.isoformat() + 'Z',
@@ -230,6 +265,7 @@ class SharedNote(db.Model):
 
     text = db.Column(db.String(280), nullable=False)
     due_at = db.Column(db.DateTime, nullable=True)
+    tz_offset_minutes = db.Column(db.Integer, nullable=False, default=0)
     completed = db.Column(db.Boolean, nullable=False, default=False)
     created_at = db.Column(db.DateTime, nullable=False, default=utcnow_naive)
 
@@ -247,8 +283,40 @@ class SharedNote(db.Model):
             'calendar_emoji': cal.emoji if cal else '💑',
             'text': self.text,
             'due_at': self.due_at.strftime('%Y-%m-%dT%H:%M:%S') if self.due_at else None,
+            'tz_offset_minutes': self.tz_offset_minutes or 0,
             'completed': self.completed,
             'creator': self.creator.to_public_dict() if self.creator else None,
             'completed_by': self.completed_by.to_public_dict() if self.completed_by else None,
             'created_at': self.created_at.isoformat() + 'Z',
         }
+
+
+class PushSubscription(db.Model):
+    __tablename__ = 'push_subscriptions'
+
+    id = db.Column(db.Integer, primary_key=True)
+    user_id = db.Column(db.Integer, db.ForeignKey('users.id', ondelete='CASCADE'), nullable=False, index=True)
+    endpoint = db.Column(db.Text, nullable=False, unique=True)
+    p256dh = db.Column(db.String(255), nullable=False)
+    auth = db.Column(db.String(255), nullable=False)
+    user_agent = db.Column(db.String(255), nullable=False, default='')
+    created_at = db.Column(db.DateTime, nullable=False, default=utcnow_naive)
+
+    user = db.relationship('User', back_populates='push_subscriptions')
+
+    def to_subscription_info(self) -> dict:
+        return {
+            'endpoint': self.endpoint,
+            'keys': {
+                'p256dh': self.p256dh,
+                'auth': self.auth,
+            },
+        }
+
+
+class ReminderDispatchLog(db.Model):
+    __tablename__ = 'reminder_dispatch_logs'
+
+    id = db.Column(db.Integer, primary_key=True)
+    dispatch_key = db.Column(db.String(180), nullable=False, unique=True, index=True)
+    dispatched_at = db.Column(db.DateTime, nullable=False, default=utcnow_naive)

@@ -10,6 +10,7 @@ from app.models import (
     db,
     utcnow_naive,
 )
+from app.push_service import schedule_event_reminder, schedule_note_reminder
 from . import api_bp
 from .auth_utils import login_required, parse_local_datetime, require_calendar_access
 
@@ -128,9 +129,14 @@ def create_event():
             return jsonify({'error': 'Invalid repeat-until date'}), 400
 
     try:
-        reminder_minutes = max(0, int(data.get('reminder_minutes', 15)))
+        reminder_minutes = max(-1, int(data.get('reminder_minutes', 15)))
     except (TypeError, ValueError):
         reminder_minutes = 15
+
+    try:
+        tz_offset_minutes = max(-840, min(840, int(data.get('tz_offset_minutes', 0))))
+    except (TypeError, ValueError):
+        tz_offset_minutes = 0
 
     event = Event(
         calendar_id=calendar_id,
@@ -145,9 +151,12 @@ def create_event():
         recurrence=recurrence,
         recurrence_until=recurrence_until,
         reminder_minutes=reminder_minutes,
+        tz_offset_minutes=tz_offset_minutes,
     )
     db.session.add(event)
     db.session.commit()
+
+    schedule_event_reminder(event)
 
     payload = event.to_dict()
     socketio.emit(
@@ -240,12 +249,20 @@ def update_event(event_id: int):
 
     if 'reminder_minutes' in data:
         try:
-            event.reminder_minutes = max(0, int(data['reminder_minutes']))
+            event.reminder_minutes = max(-1, int(data['reminder_minutes']))
+        except (TypeError, ValueError):
+            pass
+
+    if 'tz_offset_minutes' in data:
+        try:
+            event.tz_offset_minutes = max(-840, min(840, int(data['tz_offset_minutes'])))
         except (TypeError, ValueError):
             pass
 
     event.updated_at = utcnow_naive()
     db.session.commit()
+
+    schedule_event_reminder(event)
 
     payload = event.to_dict()
     if old_calendar_id != event.calendar_id:
@@ -353,14 +370,22 @@ def create_note(calendar_id: int):
         except ValueError:
             return jsonify({'error': 'Invalid due date/time'}), 400
 
+    try:
+        tz_offset_minutes = max(-840, min(840, int(data.get('tz_offset_minutes', 0))))
+    except (TypeError, ValueError):
+        tz_offset_minutes = 0
+
     note = SharedNote(
         calendar_id=calendar_id,
         created_by_id=user.id,
         text=text[:280],
         due_at=due_at,
+        tz_offset_minutes=tz_offset_minutes,
     )
     db.session.add(note)
     db.session.commit()
+
+    schedule_note_reminder(note)
 
     payload = note.to_dict()
     socketio.emit(
@@ -399,11 +424,19 @@ def update_note(note_id: int):
         else:
             note.due_at = None
 
+    if 'tz_offset_minutes' in data:
+        try:
+            note.tz_offset_minutes = max(-840, min(840, int(data['tz_offset_minutes'])))
+        except (TypeError, ValueError):
+            pass
+
     if 'completed' in data:
         note.completed = bool(data['completed'])
         note.completed_by_id = user.id if note.completed else None
 
     db.session.commit()
+
+    schedule_note_reminder(note)
 
     payload = note.to_dict()
     socketio.emit(

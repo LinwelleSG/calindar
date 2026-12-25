@@ -179,6 +179,29 @@
         return name.slice(0, 2).toUpperCase();
     }
 
+    function formatDispatchStamp(d) {
+        return `${d.getFullYear()}${pad2(d.getMonth() + 1)}${pad2(d.getDate())}T${pad2(d.getHours())}${pad2(d.getMinutes())}`;
+    }
+
+    function makeEventDispatchKey(eventId, occStart, reminderMinutes) {
+        return `ev-${eventId}-${formatDispatchStamp(occStart)}-${reminderMinutes}`;
+    }
+
+    function makeNoteDispatchKey(noteId, dueDate) {
+        return `note-${noteId}-${formatDispatchStamp(dueDate)}`;
+    }
+
+    function urlBase64ToUint8Array(base64String) {
+        const padding = '='.repeat((4 - (base64String.length % 4)) % 4);
+        const base64 = (base64String + padding).replace(/-/g, '+').replace(/_/g, '/');
+        const rawData = window.atob(base64);
+        const outputArray = new Uint8Array(rawData.length);
+        for (let i = 0; i < rawData.length; ++i) {
+            outputArray[i] = rawData.charCodeAt(i);
+        }
+        return outputArray;
+    }
+
     // =========================================================================
     // Main Application Class
     // =========================================================================
@@ -202,14 +225,21 @@
             this.pollSyncTimer = null;
             this.realtimeMode = document.body?.dataset?.realtime || 'socketio';
             this.reminderTimer = null;
+            this.exactReminderTimeout = null;
             this.confirmResolver = null;
             this.usernameCheckTimer = null;
             this.joinPreviewTimer = null;
+
+            this.vapidPublicKey = '';
+            this.pushSubscribedOnDevice = false;
+            this.pushEndpoint = null;
+            this.subscribedDevicesCount = 0;
 
             this.deferredInstallPrompt = null;
             this.pendingShortcutAction = null;
 
             this.initTheme();
+            this.initServiceWorkerMessages();
             this.initPwaInstallAndConnectivity();
             this.captureUrlParams();
             this.bindUI();
@@ -247,42 +277,343 @@
             this.applyTheme(cur === 'dark' ? 'light' : 'dark');
         }
 
-        updateBellUI() {
-            const btn = document.getElementById('notifToggleBtn');
-            if (!btn) return;
-            const granted = ('Notification' in window) && Notification.permission === 'granted' &&
-                localStorage.getItem('calindar_notif_muted') !== '1';
-            btn.classList.toggle('active-bell', granted);
-            btn.innerHTML = granted
-                ? '<i class="fa-solid fa-bell"></i>'
-                : '<i class="fa-regular fa-bell"></i>';
-            btn.title = granted
-                ? 'Reminder alerts active (tap to mute)'
-                : 'Tap to enable reminder notifications';
+        isDevicePushActive() {
+            const muted = localStorage.getItem('calindar_notif_muted') === '1';
+            if (muted) return false;
+            if (this.pushSubscribedOnDevice) return true;
+            return ('Notification' in window) && Notification.permission === 'granted';
         }
 
-        async toggleNotifications() {
-            if (!('Notification' in window)) {
-                this.toast('System notifications unavailable — in-app reminder banners remain active.', 'info');
+        initServiceWorkerMessages() {
+            if (!('serviceWorker' in navigator)) return;
+            navigator.serviceWorker.addEventListener('message', (event) => {
+                const msg = event.data || {};
+                if (msg.type === 'PUSH_RECEIVED' && msg.payload) {
+                    const p = msg.payload;
+                    if (p.dispatch_key) {
+                        this.markReminderFired(p.dispatch_key);
+                    }
+                    // Service Worker already displayed the OS/phone notification; show chime + toast in open view
+                    this.toast(p.body || 'Reminder time reached', 'reminder', p.title || '🔔 Reminder', 9500);
+                    this.playSoftChime();
+                }
+            });
+        }
+
+        async getSwRegistration() {
+            if (!('serviceWorker' in navigator)) return null;
+            try {
+                let reg = await navigator.serviceWorker.getRegistration('/');
+                if (!reg) {
+                    reg = await navigator.serviceWorker.register('/sw.js', { scope: '/' });
+                }
+                await navigator.serviceWorker.ready;
+                return (await navigator.serviceWorker.getRegistration('/')) || reg;
+            } catch {
+                return null;
+            }
+        }
+
+        async ensureVapidKey() {
+            if (this.vapidPublicKey) return this.vapidPublicKey;
+            try {
+                const res = await this.api('/api/push/vapid-public-key');
+                this.vapidPublicKey = res?.public_key || '';
+            } catch {
+                this.vapidPublicKey = '';
+            }
+            return this.vapidPublicKey;
+        }
+
+        updateBellUI() {
+            const active = this.isDevicePushActive();
+            for (const id of ['notifToggleBtn', 'mobileBellBtn']) {
+                const btn = document.getElementById(id);
+                if (!btn) continue;
+                btn.classList.toggle('active-bell', active);
+                btn.innerHTML = active
+                    ? '<i class="fa-solid fa-bell"></i>'
+                    : '<i class="fa-regular fa-bell"></i>';
+                btn.title = active
+                    ? 'Reminder alerts active on this device (tap to test or manage)'
+                    : 'Tap to enable phone & device reminder notifications';
+            }
+        }
+
+        updatePushPromptBanner() {
+            const banner = document.getElementById('pushPromptBanner');
+            if (!banner) return;
+
+            const dismissed = sessionStorage.getItem('calindar_push_banner_dismissed') === '1';
+            if (!this.user || this.calendars.length === 0 || dismissed || this.pushSubscribedOnDevice) {
+                banner.hidden = true;
                 return;
             }
-            if (Notification.permission === 'granted') {
-                const muted = localStorage.getItem('calindar_notif_muted') === '1';
-                localStorage.setItem('calindar_notif_muted', muted ? '0' : '1');
+
+            const muted = localStorage.getItem('calindar_notif_muted') === '1';
+            if (muted) {
+                banner.hidden = true;
+                return;
+            }
+
+            const titleEl = document.getElementById('pushPromptTitle');
+            const descEl = document.getElementById('pushPromptDesc');
+            const actionBtn = document.getElementById('pushPromptActionBtn');
+
+            if (this.isIosSafari() && !('PushManager' in window)) {
+                titleEl.textContent = 'Add to Home Screen for iPhone Lock-Screen Alerts';
+                descEl.textContent = 'Tap Share → Add to Home Screen in Safari to unlock iOS background push reminders.';
+                actionBtn.textContent = 'How to Enable';
+                banner.hidden = false;
+                return;
+            }
+
+            if ('Notification' in window && Notification.permission === 'denied') {
+                banner.hidden = true;
+                return;
+            }
+
+            titleEl.textContent = 'Enable Phone & Lock-Screen Reminder Alerts';
+            descEl.textContent = 'Turn on push alerts so your phone rings at the exact Reminder Alert time — even when locked.';
+            actionBtn.textContent = 'Enable Alerts';
+            banner.hidden = false;
+        }
+
+        async handlePushPromptAction() {
+            if (this.isIosSafari() && !('PushManager' in window)) {
+                this.openModal('iosInstallModal');
+                return;
+            }
+            const ok = await this.enablePushOnThisDevice();
+            if (ok) {
+                this.toast('Phone & lock-screen Reminder Alerts enabled!', 'success');
+            }
+        }
+
+        async syncExistingPushSubscription() {
+            if (!this.user || !navigator.onLine) return;
+            const muted = localStorage.getItem('calindar_notif_muted') === '1';
+            if (muted) {
+                this.pushSubscribedOnDevice = false;
                 this.updateBellUI();
-                this.toast(muted ? 'Reminder alerts enabled' : 'System notifications muted', 'success');
+                this.updatePushPromptBanner();
                 return;
             }
-            if (Notification.permission === 'denied') {
-                this.toast('Notifications are blocked in your browser/OS settings.', 'error');
+
+            if (!('serviceWorker' in navigator) || !('PushManager' in window) || !('Notification' in window)) {
+                this.updateBellUI();
+                this.updatePushPromptBanner();
                 return;
             }
-            const perm = await Notification.requestPermission();
-            if (perm === 'granted') {
-                localStorage.setItem('calindar_notif_muted', '0');
-                this.toast('Reminder notifications enabled!', 'success');
+
+            try {
+                const reg = await this.getSwRegistration();
+                if (!reg || !reg.pushManager) return;
+
+                let sub = await reg.pushManager.getSubscription();
+                if (!sub && Notification.permission === 'granted') {
+                    const pubKey = await this.ensureVapidKey();
+                    if (pubKey) {
+                        sub = await reg.pushManager.subscribe({
+                            userVisibleOnly: true,
+                            applicationServerKey: urlBase64ToUint8Array(pubKey),
+                        });
+                    }
+                }
+
+                if (sub) {
+                    const res = await this.api('/api/push/subscribe', {
+                        method: 'POST',
+                        body: { subscription: sub.toJSON() },
+                    });
+                    this.pushSubscribedOnDevice = true;
+                    this.pushEndpoint = sub.endpoint;
+                    this.subscribedDevicesCount = res?.subscribed_devices || 1;
+                }
+            } catch {
+                // Keep foreground fallback active if PushManager isn't ready yet
             }
+
             this.updateBellUI();
+            this.updatePushPromptBanner();
+        }
+
+        async enablePushOnThisDevice({ silentIfUnsupported = false } = {}) {
+            if (this.isIosSafari() && !('PushManager' in window)) {
+                if (!silentIfUnsupported) {
+                    this.openModal('iosInstallModal');
+                }
+                return false;
+            }
+
+            if (!('Notification' in window)) {
+                if (!silentIfUnsupported) {
+                    this.toast('System notifications are unavailable in this browser — in-app alerts remain active.', 'info');
+                }
+                return false;
+            }
+
+            let perm = Notification.permission;
+            if (perm === 'default') {
+                try {
+                    perm = await Notification.requestPermission();
+                } catch {
+                    perm = Notification.permission;
+                }
+            }
+
+            if (perm !== 'granted') {
+                this.updateBellUI();
+                this.updatePushPromptBanner();
+                this.refreshNotifModalUI();
+                if (!silentIfUnsupported) {
+                    this.toast('Notifications are blocked — enable Notifications for Calindar in your phone/browser Settings.', 'error');
+                }
+                return false;
+            }
+
+            localStorage.setItem('calindar_notif_muted', '0');
+
+            if ('serviceWorker' in navigator && 'PushManager' in window) {
+                try {
+                    const pubKey = await this.ensureVapidKey();
+                    const reg = await this.getSwRegistration();
+                    if (reg && reg.pushManager && pubKey) {
+                        let sub = await reg.pushManager.getSubscription();
+                        if (!sub) {
+                            sub = await reg.pushManager.subscribe({
+                                userVisibleOnly: true,
+                                applicationServerKey: urlBase64ToUint8Array(pubKey),
+                            });
+                        }
+                        if (sub) {
+                            const res = await this.api('/api/push/subscribe', {
+                                method: 'POST',
+                                body: { subscription: sub.toJSON() },
+                            });
+                            this.pushSubscribedOnDevice = true;
+                            this.pushEndpoint = sub.endpoint;
+                            this.subscribedDevicesCount = res?.subscribed_devices || 1;
+                        }
+                    }
+                } catch {
+                    // Permission is still granted for foreground/SW notifications
+                }
+            }
+
+            this.updateBellUI();
+            this.updatePushPromptBanner();
+            this.refreshNotifModalUI();
+            return true;
+        }
+
+        async mutePushOnThisDevice() {
+            localStorage.setItem('calindar_notif_muted', '1');
+            try {
+                let endpoint = this.pushEndpoint;
+                if ('serviceWorker' in navigator && 'PushManager' in window) {
+                    const reg = await navigator.serviceWorker.getRegistration('/');
+                    const sub = await reg?.pushManager?.getSubscription();
+                    if (sub) {
+                        endpoint = sub.endpoint;
+                        await sub.unsubscribe().catch(() => {});
+                    }
+                }
+                if (endpoint && this.user) {
+                    await this.api('/api/push/unsubscribe', {
+                        method: 'POST',
+                        body: { endpoint },
+                    }).catch(() => {});
+                }
+            } catch {
+                // ignore
+            }
+            this.pushSubscribedOnDevice = false;
+            this.pushEndpoint = null;
+            this.updateBellUI();
+            this.updatePushPromptBanner();
+            this.refreshNotifModalUI();
+            this.toast('Reminder notifications muted on this device', 'info');
+        }
+
+        openNotifModal() {
+            this.refreshNotifModalUI();
+            this.openModal('notifModal');
+        }
+
+        refreshNotifModalUI() {
+            const badge = document.getElementById('notifStatusBadge');
+            const desc = document.getElementById('notifStatusDesc');
+            const iosHint = document.getElementById('notifIosHint');
+            const toggleBtn = document.getElementById('notifModalToggleBtn');
+            const testBtn = document.getElementById('sendTestPushBtn');
+            if (!badge || !desc || !toggleBtn) return;
+
+            const iosNeedsInstall = this.isIosSafari() && !('PushManager' in window);
+            if (iosHint) iosHint.hidden = !iosNeedsInstall;
+
+            const muted = localStorage.getItem('calindar_notif_muted') === '1';
+            const blocked = ('Notification' in window) && Notification.permission === 'denied';
+            const active = this.isDevicePushActive();
+
+            badge.className = 'notif-status-pill';
+            if (blocked) {
+                badge.classList.add('blocked');
+                badge.textContent = 'Blocked in Browser Settings';
+                desc.textContent = 'Notifications are currently blocked by your browser or phone OS settings. Allow notifications for Calindar in Settings, then tap Enable below.';
+                toggleBtn.innerHTML = '<i class="fa-solid fa-bell"></i><span>Retry Enabling Alerts</span>';
+                if (testBtn) testBtn.disabled = true;
+            } else if (active && !muted) {
+                badge.classList.add('active');
+                badge.textContent = this.pushSubscribedOnDevice
+                    ? '✓ Lock-Screen Push Active'
+                    : '✓ Browser Alerts Active';
+                desc.textContent = this.pushSubscribedOnDevice
+                    ? 'This device is registered for encrypted background Web Push. You will receive notifications at your selected Reminder Alert time even when the screen is locked.'
+                    : 'Notifications are enabled for this browser.';
+                toggleBtn.innerHTML = '<i class="fa-regular fa-bell-slash"></i><span>Mute Alerts on This Device</span>';
+                if (testBtn) testBtn.disabled = false;
+            } else {
+                badge.textContent = muted ? 'Muted on This Device' : 'Not Enabled Yet';
+                desc.textContent = iosNeedsInstall
+                    ? 'Install Calindar to your iPhone/iPad Home Screen first, then tap Enable Alerts to receive lock-screen reminders.'
+                    : 'Enable push alerts on this phone or computer to receive notifications at the exact Reminder Alert time.';
+                toggleBtn.innerHTML = '<i class="fa-solid fa-bell"></i><span>Enable Alerts on This Device</span>';
+                if (testBtn) testBtn.disabled = false;
+            }
+        }
+
+        async handleNotifModalToggle() {
+            if (this.isDevicePushActive()) {
+                await this.mutePushOnThisDevice();
+            } else {
+                const ok = await this.enablePushOnThisDevice();
+                if (ok) {
+                    this.toast('Reminder alerts enabled on this device!', 'success');
+                }
+            }
+        }
+
+        async sendTestPush() {
+            const btn = document.getElementById('sendTestPushBtn');
+            if (btn) btn.disabled = true;
+            try {
+                if (!this.pushSubscribedOnDevice) {
+                    const ok = await this.enablePushOnThisDevice();
+                    if (!ok) return;
+                }
+                const res = await this.api('/api/push/test', { method: 'POST' });
+                this.toast(res.message || 'Test notification sent!', 'success');
+            } catch (err) {
+                // Fallback to direct ServiceWorker notification if push endpoint wasn't available
+                await this.fireAlert('🔔 Calindar Test Alert', 'Your device reminder alerts are working!', 'calindar-local-test');
+                if (err?.status && err.status !== 400) {
+                    this.toast(err.message, 'error');
+                }
+            } finally {
+                if (btn) btn.disabled = false;
+                this.refreshNotifModalUI();
+            }
         }
 
         // ---------------------------------------------------------------------
@@ -587,6 +918,8 @@
             this.calendars = [];
             this.events = [];
             this.notes = [];
+            this.pushSubscribedOnDevice = false;
+            this.pushEndpoint = null;
             this.closeMobileDrawers();
             this.showAuthView();
             this.toast('Signed out', 'info');
@@ -614,6 +947,7 @@
             } else {
                 await this.refreshAllData();
                 this.connectSocket();
+                this.syncExistingPushSubscription().catch(() => {});
             }
 
             this.startReminderEngine();
@@ -655,6 +989,12 @@
                 this.calendars = bundle.calendars || [];
                 this.events = bundle.events || [];
                 this.notes = bundle.notes || [];
+                if (bundle.vapid_public_key) {
+                    this.vapidPublicKey = bundle.vapid_public_key;
+                }
+                if (typeof bundle.subscribed_devices === 'number') {
+                    this.subscribedDevicesCount = bundle.subscribed_devices;
+                }
 
                 for (const cal of this.calendars) {
                     if (Array.isArray(cal.online_user_ids)) {
@@ -680,6 +1020,7 @@
             }
 
             this.renderEverything();
+            this.scheduleNextExactTimer();
         }
 
         updateSyncBadge(live) {
@@ -840,6 +1181,7 @@
             this.recomputeCalendarCounts();
             this.saveOfflineSnapshot();
             this.renderEverything();
+            this.scheduleNextExactTimer();
         }
 
         removeEventLocal(eventId) {
@@ -847,6 +1189,7 @@
             this.recomputeCalendarCounts();
             this.saveOfflineSnapshot();
             this.renderEverything();
+            this.scheduleNextExactTimer();
         }
 
         upsertNoteLocal(note) {
@@ -859,6 +1202,7 @@
             this.recomputeCalendarCounts();
             this.saveOfflineSnapshot();
             this.renderEverything();
+            this.scheduleNextExactTimer();
         }
 
         recomputeCalendarCounts() {
@@ -933,6 +1277,7 @@
                 this.renderCalendarCanvas();
             }
             this.renderInspector();
+            this.updatePushPromptBanner();
         }
 
         renderSidebar() {
@@ -1810,7 +2155,11 @@
                 document.getElementById('eventRecurrenceUntil').value = existing.recurrence_until
                     ? toDateInputValue(parseLocalISO(existing.recurrence_until))
                     : '';
-                document.getElementById('eventReminderSelect').value = String(existing.reminder_minutes ?? 15);
+                const rawRem = (existing.reminder_minutes !== null && existing.reminder_minutes !== undefined)
+                    ? String(existing.reminder_minutes)
+                    : '15';
+                const remSel = document.getElementById('eventReminderSelect');
+                remSel.value = [...remSel.options].some(o => o.value === rawRem) ? rawRem : '15';
                 document.getElementById('eventLocationInput').value = existing.location || '';
                 document.getElementById('eventDescInput').value = existing.description || '';
 
@@ -1849,6 +2198,51 @@
 
             const rec = document.getElementById('eventRecurrenceSelect').value;
             document.getElementById('recurrenceUntilField').hidden = rec === 'none';
+            this.updateReminderPreviewHint();
+        }
+
+        updateReminderPreviewHint() {
+            const hint = document.getElementById('reminderPreviewHint');
+            if (!hint) return;
+
+            const reminderMinutes = Number(document.getElementById('eventReminderSelect')?.value ?? 15);
+            if (reminderMinutes < 0) {
+                hint.textContent = '🔕 No notification will be sent for this event.';
+                hint.classList.add('muted');
+                return;
+            }
+
+            hint.classList.remove('muted');
+            const allDay = document.getElementById('eventAllDayCheck')?.checked;
+            const startDate = document.getElementById('eventStartDate')?.value;
+            const startTime = document.getElementById('eventStartTime')?.value || '09:00';
+            const rec = document.getElementById('eventRecurrenceSelect')?.value || 'none';
+            if (!startDate) {
+                hint.textContent = '';
+                return;
+            }
+
+            const startIso = allDay ? `${startDate}T00:00:00` : `${startDate}T${startTime}:00`;
+            const startDt = parseLocalISO(startIso);
+            if (!startDt || isNaN(startDt.getTime())) {
+                hint.textContent = '';
+                return;
+            }
+
+            const alertDt = new Date(startDt.getTime() - reminderMinutes * 60000);
+            const now = new Date();
+
+            if (rec === 'none' && startDt.getTime() < now.getTime() - 120000) {
+                hint.textContent = '⚠️ Event start time is in the past — choose a future time to receive an alert.';
+                return;
+            }
+
+            if (rec === 'none' && alertDt.getTime() <= now.getTime()) {
+                hint.textContent = '🔔 Alert window is active now — notification will ring immediately upon saving!';
+                return;
+            }
+
+            hint.textContent = `🔔 Alert will ring ${this.describeRelativeDate(alertDt, false)}`;
         }
 
         async handleEventSubmit(e) {
@@ -1870,10 +2264,21 @@
 
             const start_time = all_day ? `${startDate}T00:00:00` : `${startDate}T${startTime}:00`;
             const end_time = all_day ? `${endDate}T23:59:59` : `${endDate}T${endTime}:00`;
+            const startDt = parseLocalISO(start_time);
+            const endDt = parseLocalISO(end_time);
 
-            if (parseLocalISO(end_time) < parseLocalISO(start_time)) {
+            if (endDt < startDt) {
                 this.toast('End date/time must be after start date/time', 'error');
                 return;
+            }
+
+            // Ensure phone/browser Web Push subscription is registered BEFORE saving a reminded event
+            if (
+                reminder_minutes >= 0 &&
+                !this.pushSubscribedOnDevice &&
+                localStorage.getItem('calindar_notif_muted') !== '1'
+            ) {
+                await this.enablePushOnThisDevice({ silentIfUnsupported: true });
             }
 
             const body = {
@@ -1886,6 +2291,7 @@
                 recurrence,
                 recurrence_until: (recurrence !== 'none' && recurrenceUntilRaw) ? `${recurrenceUntilRaw}T23:59:59` : null,
                 reminder_minutes,
+                tz_offset_minutes: startDt.getTimezoneOffset(),
                 location,
                 description,
             };
@@ -1946,12 +2352,26 @@
                 ? this.activeCalendarId
                 : Number(document.getElementById('quickNoteCalSelect').value || this.calendars[0].id);
 
+            if (
+                dueVal &&
+                !this.pushSubscribedOnDevice &&
+                localStorage.getItem('calindar_notif_muted') !== '1'
+            ) {
+                await this.enablePushOnThisDevice({ silentIfUnsupported: true });
+            }
+
+            const dueIso = dueVal ? `${dueVal}:00` : null;
+            const tzOffset = dueIso
+                ? parseLocalISO(dueIso).getTimezoneOffset()
+                : new Date().getTimezoneOffset();
+
             try {
                 const created = await this.api(`/api/calendars/${calId}/notes`, {
                     method: 'POST',
                     body: {
                         text,
-                        due_at: dueVal ? `${dueVal}:00` : null,
+                        due_at: dueIso,
+                        tz_offset_minutes: tzOffset,
                     },
                 });
                 this.upsertNoteLocal(created);
@@ -2053,7 +2473,11 @@
         startReminderEngine() {
             this.stopReminderEngine();
             this.checkDueReminders();
-            this.reminderTimer = setInterval(() => this.checkDueReminders(), 15000);
+            this.scheduleNextExactTimer();
+            this.reminderTimer = setInterval(() => {
+                this.checkDueReminders();
+                this.scheduleNextExactTimer();
+            }, 10000);
         }
 
         stopReminderEngine() {
@@ -2061,46 +2485,55 @@
                 clearInterval(this.reminderTimer);
                 this.reminderTimer = null;
             }
+            if (this.exactReminderTimeout) {
+                clearTimeout(this.exactReminderTimeout);
+                this.exactReminderTimeout = null;
+            }
         }
 
         getFiredMap() {
             try {
-                return JSON.parse(localStorage.getItem('calindar_fired_v2') || '{}');
+                return JSON.parse(localStorage.getItem('calindar_fired_v3') || '{}');
             } catch {
                 return {};
             }
         }
 
         markReminderFired(key) {
+            if (!key) return;
             const map = this.getFiredMap();
             map[key] = Date.now();
             const cutoff = Date.now() - 7 * 86400000;
             for (const [k, ts] of Object.entries(map)) {
                 if (ts < cutoff) delete map[k];
             }
-            localStorage.setItem('calindar_fired_v2', JSON.stringify(map));
+            localStorage.setItem('calindar_fired_v3', JSON.stringify(map));
         }
 
-        checkDueReminders() {
+        scheduleNextExactTimer() {
+            if (this.exactReminderTimeout) {
+                clearTimeout(this.exactReminderTimeout);
+                this.exactReminderTimeout = null;
+            }
             if (!this.user) return;
-            const now = new Date();
-            const horizon = new Date(now.getTime() + 26 * 3600 * 1000);
+
+            const nowMs = Date.now();
+            const horizon = new Date(nowMs + 48 * 3600 * 1000);
             const fired = this.getFiredMap();
+            let earliestFutureMs = Infinity;
 
-            const occs = expandEventsForRange(this.events, new Date(now.getTime() - 10 * 60000), horizon);
+            const occs = expandEventsForRange(this.events, new Date(nowMs - 5 * 60000), horizon);
             for (const occ of occs) {
-                if (!occ.reminder_minutes || occ.reminder_minutes <= 0) continue;
-                const triggerMs = occ.occurrenceStart.getTime() - occ.reminder_minutes * 60000;
-                const key = `ev_${occ.occurrenceKey}_${occ.reminder_minutes}`;
-                if (fired[key]) continue;
+                if (occ.reminder_minutes === null || occ.reminder_minutes === undefined) continue;
+                const remMins = Number(occ.reminder_minutes);
+                if (remMins < 0) continue;
 
-                if (now.getTime() >= triggerMs && now.getTime() <= occ.occurrenceStart.getTime() + 5 * 60000) {
-                    const minsLeft = Math.max(0, Math.round((occ.occurrenceStart.getTime() - now.getTime()) / 60000));
-                    const body = minsLeft <= 0
-                        ? `Starting now (${occ.calendar_name})`
-                        : `Starts in ${minsLeft} min · ${formatReadableTime(occ.occurrenceStart)}`;
-                    this.fireAlert(`🔔 ${occ.title}`, body, key);
-                    this.markReminderFired(key);
+                const dKey = makeEventDispatchKey(occ.id, occ.occurrenceStart, remMins);
+                if (fired[dKey]) continue;
+
+                const triggerMs = occ.occurrenceStart.getTime() - remMins * 60000;
+                if (triggerMs > nowMs && triggerMs < earliestFutureMs) {
+                    earliestFutureMs = triggerMs;
                 }
             }
 
@@ -2108,11 +2541,70 @@
                 if (note.completed || !note.due_at) continue;
                 const due = parseLocalISO(note.due_at);
                 if (!due) continue;
-                const key = `note_${note.id}_${due.getTime()}`;
-                if (fired[key]) continue;
-                if (now.getTime() >= due.getTime() && now.getTime() <= due.getTime() + 10 * 60000) {
-                    this.fireAlert('🔔 Shared Reminder', `${note.text} (${note.calendar_name})`, key);
-                    this.markReminderFired(key);
+                const dKey = makeNoteDispatchKey(note.id, due);
+                if (fired[dKey]) continue;
+
+                const dueMs = due.getTime();
+                if (dueMs > nowMs && dueMs < earliestFutureMs) {
+                    earliestFutureMs = dueMs;
+                }
+            }
+
+            if (Number.isFinite(earliestFutureMs)) {
+                const waitMs = Math.max(50, Math.min(2147483000, earliestFutureMs - nowMs + 80));
+                this.exactReminderTimeout = setTimeout(() => {
+                    this.checkDueReminders();
+                    this.scheduleNextExactTimer();
+                }, waitMs);
+            }
+        }
+
+        checkDueReminders() {
+            if (!this.user) return;
+            const now = new Date();
+            const nowMs = now.getTime();
+            const horizon = new Date(nowMs + 26 * 3600 * 1000);
+            const fired = this.getFiredMap();
+
+            const occs = expandEventsForRange(this.events, new Date(nowMs - 10 * 60000), horizon);
+            for (const occ of occs) {
+                if (occ.reminder_minutes === null || occ.reminder_minutes === undefined) continue;
+                const remMins = Number(occ.reminder_minutes);
+                if (remMins < 0) continue;
+
+                const triggerMs = occ.occurrenceStart.getTime() - remMins * 60000;
+                const dispatchKey = makeEventDispatchKey(occ.id, occ.occurrenceStart, remMins);
+                if (fired[dispatchKey]) continue;
+
+                if (nowMs >= triggerMs && nowMs <= occ.occurrenceStart.getTime() + 5 * 60000) {
+                    const minsLeft = Math.round((occ.occurrenceStart.getTime() - nowMs) / 60000);
+                    let body;
+                    if (minsLeft <= 0) {
+                        body = `Starting now · ${occ.all_day ? 'All day' : formatReadableTime(occ.occurrenceStart)} (${occ.calendar_name || 'Calindar'})`;
+                    } else if (minsLeft === 1) {
+                        body = `Starts in 1 minute · ${formatReadableTime(occ.occurrenceStart)}`;
+                    } else if (minsLeft < 60) {
+                        body = `Starts in ${minsLeft} minutes · ${formatReadableTime(occ.occurrenceStart)}`;
+                    } else if (minsLeft < 1440) {
+                        const hrs = Math.round(minsLeft / 60);
+                        body = `Starts in ${hrs} hour${hrs !== 1 ? 's' : ''} · ${formatReadableTime(occ.occurrenceStart)}`;
+                    } else {
+                        body = `Tomorrow · ${formatReadableTime(occ.occurrenceStart)}`;
+                    }
+                    this.markReminderFired(dispatchKey);
+                    this.fireAlert(`🔔 ${occ.title}`, body, `calindar-${dispatchKey}`);
+                }
+            }
+
+            for (const note of this.notes) {
+                if (note.completed || !note.due_at) continue;
+                const due = parseLocalISO(note.due_at);
+                if (!due) continue;
+                const dispatchKey = makeNoteDispatchKey(note.id, due);
+                if (fired[dispatchKey]) continue;
+                if (nowMs >= due.getTime() && nowMs <= due.getTime() + 10 * 60000) {
+                    this.markReminderFired(dispatchKey);
+                    this.fireAlert('🔔 Shared Reminder', `${note.text} (${note.calendar_name || 'Calindar'})`, `calindar-${dispatchKey}`);
                 }
             }
         }
@@ -2127,14 +2619,17 @@
                 localStorage.getItem('calindar_notif_muted') !== '1'
             ) {
                 try {
-                    // Use ServiceWorker showNotification first (required on Android Chrome PWAs!)
+                    // Use ServiceWorker showNotification first (required on Android/iOS PWAs!)
                     if ('serviceWorker' in navigator) {
-                        const reg = await navigator.serviceWorker.getRegistration();
+                        const reg = await navigator.serviceWorker.getRegistration('/');
                         if (reg && reg.showNotification) {
                             await reg.showNotification(title, {
                                 body: message,
                                 icon: '/static/icons/icon-192x192.png',
                                 badge: '/static/icons/icon-192x192.png',
+                                vibrate: [220, 100, 220],
+                                renotify: true,
+                                requireInteraction: true,
                                 tag,
                             });
                             return;
@@ -2338,7 +2833,16 @@
             // Theme, Notifications & PWA Install
             document.getElementById('themeToggleBtn')?.addEventListener('click', () => this.toggleTheme());
             document.getElementById('authThemeToggle')?.addEventListener('click', () => this.toggleTheme());
-            document.getElementById('notifToggleBtn')?.addEventListener('click', () => this.toggleNotifications());
+            document.getElementById('notifToggleBtn')?.addEventListener('click', () => this.openNotifModal());
+            document.getElementById('mobileBellBtn')?.addEventListener('click', () => this.openNotifModal());
+            document.getElementById('notifModalToggleBtn')?.addEventListener('click', () => this.handleNotifModalToggle());
+            document.getElementById('sendTestPushBtn')?.addEventListener('click', () => this.sendTestPush());
+            document.getElementById('pushPromptActionBtn')?.addEventListener('click', () => this.handlePushPromptAction());
+            document.getElementById('pushPromptDismissBtn')?.addEventListener('click', () => {
+                sessionStorage.setItem('calindar_push_banner_dismissed', '1');
+                const banner = document.getElementById('pushPromptBanner');
+                if (banner) banner.hidden = true;
+            });
             document.getElementById('installPwaBtn')?.addEventListener('click', () => this.triggerInstallFlow());
             document.getElementById('authInstallBtn')?.addEventListener('click', () => this.triggerInstallFlow());
 
@@ -2457,12 +2961,14 @@
             document.getElementById('addOnSelectedDayBtn')?.addEventListener('click', () => this.openEventModal(null, this.selectedDate));
             document.getElementById('eventAllDayCheck')?.addEventListener('change', () => this.syncEventFormControls());
             document.getElementById('eventRecurrenceSelect')?.addEventListener('change', () => this.syncEventFormControls());
+            document.getElementById('eventReminderSelect')?.addEventListener('change', () => this.updateReminderPreviewHint());
 
             document.getElementById('eventStartDate')?.addEventListener('change', (e) => {
                 const endInput = document.getElementById('eventEndDate');
                 if (endInput.value < e.target.value) {
                     endInput.value = e.target.value;
                 }
+                this.updateReminderPreviewHint();
             });
             document.getElementById('eventStartTime')?.addEventListener('change', (e) => {
                 const sDate = document.getElementById('eventStartDate').value;
@@ -2473,6 +2979,7 @@
                     const nextH = Math.min(23, hh + 1);
                     eTimeInput.value = `${pad2(nextH)}:${pad2(mm)}`;
                 }
+                this.updateReminderPreviewHint();
             });
 
             document.getElementById('eventForm')?.addEventListener('submit', (e) => this.handleEventSubmit(e));

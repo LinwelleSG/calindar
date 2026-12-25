@@ -1,9 +1,10 @@
 from datetime import timedelta
-from flask import Response, g, jsonify, request
+from flask import current_app, Response, g, jsonify, request
 from app import socketio
 from app.models import (
     Calendar,
     Event,
+    PushSubscription,
     SharedNote,
     User,
     UserCalendar,
@@ -66,11 +67,15 @@ def get_workspace_bundle():
         events = []
         notes = []
 
+    push_count = PushSubscription.query.filter_by(user_id=user.id).count()
+
     return jsonify({
         'user': user.to_dict(),
         'calendars': calendars,
         'events': events,
         'notes': notes,
+        'vapid_public_key': current_app.config.get('VAPID_PUBLIC_KEY', ''),
+        'subscribed_devices': push_count,
     }), 200
 
 
@@ -415,10 +420,11 @@ def export_calendar_ics(calendar_id: int):
                 rrule += f';UNTIL={ev.recurrence_until.strftime("%Y%m%dT%H%M%S")}'
             lines.append(rrule)
 
-        if ev.reminder_minutes and ev.reminder_minutes > 0:
+        if ev.reminder_minutes is not None and ev.reminder_minutes >= 0:
+            trigger = 'TRIGGER:PT0S' if ev.reminder_minutes == 0 else f'TRIGGER:-PT{ev.reminder_minutes}M'
             lines.extend([
                 'BEGIN:VALARM',
-                f'TRIGGER:-PT{ev.reminder_minutes}M',
+                trigger,
                 'ACTION:DISPLAY',
                 f'DESCRIPTION:Reminder: {_ics_escape(ev.title)}',
                 'END:VALARM',

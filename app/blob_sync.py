@@ -129,7 +129,8 @@ def pull_latest_snapshot(app: Flask, db) -> None:
                 f.write(payload)
             os.replace(tmp_path, db_path)
 
-            db.create_all()
+            from app.models import ensure_schema_ready
+            ensure_schema_ready(db)
             _loaded_by_db_path[db_path] = latest.pathname
         except Exception as exc:
             logger.error('Failed to restore SQLite snapshot from Vercel Blob: %s', exc)

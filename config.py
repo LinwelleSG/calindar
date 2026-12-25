@@ -1,4 +1,6 @@
+import base64
 import hashlib
+import json
 import os
 import secrets
 import tempfile
@@ -112,6 +114,50 @@ def _load_or_create_secret_key() -> str:
     return generated
 
 
+def _generate_vapid_pair() -> tuple[str, str]:
+    from cryptography.hazmat.primitives import serialization
+    from py_vapid import Vapid01
+
+    v = Vapid01()
+    v.generate_keys()
+    raw_pub = v.public_key.public_bytes(
+        encoding=serialization.Encoding.X962,
+        format=serialization.PublicFormat.UncompressedPoint,
+    )
+    pub = base64.urlsafe_b64encode(raw_pub).decode('ascii').rstrip('=')
+    priv_num = v.private_key.private_numbers().private_value
+    priv = base64.urlsafe_b64encode(priv_num.to_bytes(32, 'big')).decode('ascii').rstrip('=')
+    return pub, priv
+
+
+def _load_or_create_vapid_keys() -> tuple[str, str]:
+    env_pub = os.environ.get('VAPID_PUBLIC_KEY', '').strip()
+    env_priv = os.environ.get('VAPID_PRIVATE_KEY', '').strip()
+    if env_pub and env_priv:
+        return env_pub, env_priv
+
+    vapid_file = os.path.join(WRITABLE_DIR, '.vapid_keys.json')
+    if os.path.exists(vapid_file):
+        try:
+            with open(vapid_file, 'r', encoding='utf-8') as f:
+                saved = json.load(f)
+                if saved.get('public_key') and saved.get('private_key'):
+                    return saved['public_key'], saved['private_key']
+        except (OSError, ValueError):
+            pass
+
+    pub, priv = _generate_vapid_pair()
+    try:
+        with open(vapid_file, 'w', encoding='utf-8') as f:
+            json.dump({'public_key': pub, 'private_key': priv}, f)
+    except OSError:
+        pass
+    return pub, priv
+
+
+_VAPID_PUB, _VAPID_PRIV = _load_or_create_vapid_keys()
+
+
 def _resolve_database_uri() -> str:
     raw = _raw_external_db_url()
     if raw:
@@ -128,8 +174,6 @@ def _resolve_database_uri() -> str:
 
 def _resolve_engine_options() -> dict:
     if IS_VERCEL and not _has_external_postgres():
-        # NullPool ensures SQLite file handles close immediately between serverless requests
-        # so Vercel Blob SQLite snapshot sync can atomically swap /tmp/calindar.db.
         return {'poolclass': NullPool}
     return {
         'pool_pre_ping': True,
@@ -142,7 +186,7 @@ class Config:
     SQLALCHEMY_DATABASE_URI = _resolve_database_uri()
     SQLALCHEMY_TRACK_MODIFICATIONS = False
     SQLALCHEMY_ENGINE_OPTIONS = _resolve_engine_options()
-    MAX_CONTENT_LENGTH = 1 * 1024 * 1024  # 1 MB JSON payload limit
+    MAX_CONTENT_LENGTH = 1 * 1024 * 1024
 
     SESSION_COOKIE_NAME = 'calindar_session'
     SESSION_COOKIE_HTTPONLY = True
@@ -153,6 +197,10 @@ class Config:
     CORS_ORIGINS = os.environ.get('CORS_ORIGINS', '*')
     RATE_LIMIT_ENABLED = True
     REALTIME_MODE = os.environ.get('REALTIME_MODE', 'polling' if IS_VERCEL else 'socketio')
+
+    VAPID_PUBLIC_KEY = _VAPID_PUB
+    VAPID_PRIVATE_KEY = _VAPID_PRIV
+    VAPID_CLAIM_EMAIL = os.environ.get('VAPID_CLAIM_EMAIL', 'mailto:alerts@calindar.app')
 
 
 class DevelopmentConfig(Config):

@@ -62,7 +62,7 @@ def create_app(config_name: str | None = None) -> Flask:
             format='%(asctime)s [%(levelname)s] %(name)s: %(message)s',
         )
 
-    from app.models import db
+    from app.models import db, ensure_schema_ready
     db.init_app(app)
 
     cors_origins = app.config.get('CORS_ORIGINS', '*')
@@ -93,11 +93,24 @@ def create_app(config_name: str | None = None) -> Flask:
     app.register_blueprint(main_bp)
 
     app.before_request(verify_same_origin_for_mutations)
+
+    @app.before_request
+    def _bind_vercel_oidc_request_headers():
+        if IS_VERCEL:
+            try:
+                from vercel.headers import set_headers
+                set_headers(dict(request.headers))
+            except Exception:
+                pass
+
     register_blob_sync(app, db)
     app.after_request(apply_security_headers)
 
     with app.app_context():
-        db.create_all()
+        ensure_schema_ready(db)
+
+    from app.push_service import start_local_reminder_worker
+    start_local_reminder_worker(app)
 
     @app.template_filter('cache_bust')
     def cache_bust_filter(filename: str) -> str:

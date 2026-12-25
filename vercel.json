@@ -3,11 +3,28 @@
   "functions": {
     "api/index.py": {
       "includeFiles": "{app/**,static/**,templates/**,config.py}"
+    },
+    "api/queue_reminders.py": {
+      "includeFiles": "{app/**,config.py}",
+      "experimentalTriggers": [
+        {
+          "type": "queue/v2beta",
+          "topic": "calindar-reminders",
+          "retryAfterSeconds": 30,
+          "maxDeliveries": 5
+        }
+      ]
+    }
+  },
+  "schedules": {
+    "reminder-sweep": {
+      "schedule": "0 */6 * * *",
+      "topic": "calindar-reminders"
     }
   },
   "rewrites": [
     {
-      "source": "/(.*)",
+      "source": "/((?!api/queue_reminders).*)",
       "destination": "/api/index"
     }
   ]
