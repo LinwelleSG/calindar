@@ -114,7 +114,7 @@ class CalindarTestCase(unittest.TestCase):
         self.assertEqual(good_login.status_code, 200)
         self.assertEqual(good_login.get_json()['user']['username'], 'maya')
 
-    def test_rate_limiting_and_production_demo_gating(self):
+    def test_rate_limiting_and_demo_removed(self):
         # Exceeding 15 login attempts in 60s returns 429 Too Many Requests
         statuses = []
         for _ in range(16):
@@ -122,13 +122,11 @@ class CalindarTestCase(unittest.TestCase):
             statuses.append(r.status_code)
         self.assertIn(429, statuses)
 
-        # Verify production config disables debug and gates demo mode by default
-        prod_app = create_app('production')
-        self.assertFalse(prod_app.debug)
-        self.assertFalse(prod_app.config['ENABLE_DEMO_MODE'])
-        prod_client = prod_app.test_client()
-        self.assertNotIn('data-demo-persona', prod_client.get('/').get_data(as_text=True))
-        self.assertEqual(prod_client.post('/api/auth/demo').status_code, 403)
+        # Verify demo endpoints and sign-in demo options are completely removed
+        html = self.maya.get('/').get_data(as_text=True)
+        self.assertNotIn('data-demo-persona', html)
+        self.assertNotIn('Demo as Maya', html)
+        self.assertEqual(self.maya.post('/api/auth/demo').status_code, 404)
 
     def test_partner_calendar_sharing_events_notes_and_ics(self):
         self._register(self.maya, 'maya', 'pass1234', 'Maya', '#C86D51')
@@ -189,8 +187,12 @@ class CalindarTestCase(unittest.TestCase):
         ev2_id = ev2.get_json()['id']
         self.assertEqual(ev2.get_json()['creator']['display_name'], 'Alex')
 
+        # Both partners see both events via /api/events and single-request /api/workspace
         maya_events = self.maya.get('/api/events').get_json()
         self.assertEqual(len(maya_events), 2)
+        ws_bundle = self.alex.get('/api/workspace').get_json()
+        self.assertEqual(len(ws_bundle['calendars']), 1)
+        self.assertEqual(len(ws_bundle['events']), 2)
 
         upd = self.maya.put(f'/api/events/{ev2_id}', json={'title': 'Candlelight Dinner at Osteria'})
         self.assertEqual(upd.status_code, 200)
@@ -252,21 +254,104 @@ class CalindarTestCase(unittest.TestCase):
         maya_ws.disconnect()
         alex_ws.disconnect()
 
-    def test_one_click_partner_demo_seed(self):
-        res_maya = self.maya.post('/api/auth/demo', json={'persona': 'maya'})
-        self.assertEqual(res_maya.status_code, 200)
-        self.assertEqual(res_maya.get_json()['user']['username'], 'maya')
+    def test_multi_container_vercel_blob_sqlite_sync(self):
+        import os
+        import tempfile
+        from types import SimpleNamespace
+        import app.blob_sync as bs_mod
+        from sqlalchemy.pool import NullPool
 
-        res_alex = self.alex.post('/api/auth/demo', json={'persona': 'alex'})
-        self.assertEqual(res_alex.status_code, 200)
-        self.assertEqual(res_alex.get_json()['user']['username'], 'alex')
+        class FakeBlobStore:
+            def __init__(self):
+                self.files: dict[str, bytes] = {}
 
-        cals = self.maya.get('/api/calendars').get_json()
-        self.assertEqual(len(cals), 2)
-        events = self.alex.get('/api/events').get_json()
-        self.assertGreaterEqual(len(events), 5)
-        notes = self.alex.get('/api/notes').get_json()
-        self.assertEqual(len(notes), 3)
+            def query_blobs(self, *, prefix=''):
+                return [SimpleNamespace(pathname=k, size=len(v)) for k, v in sorted(self.files.items()) if k.startswith(prefix)]
+
+            def get_blob(self, pathname, *, access='private'):
+                return SimpleNamespace(body=self.files[pathname])
+
+            def put_blob(self, pathname, body, **kwargs):
+                self.files[pathname] = bytes(body)
+                return SimpleNamespace(pathname=pathname)
+
+            def delete_blob(self, url_or_pathname):
+                keys = [url_or_pathname] if isinstance(url_or_pathname, str) else list(url_or_pathname)
+                for k in keys:
+                    self.files.pop(k, None)
+
+        fake_blob = FakeBlobStore()
+        tmpdir = tempfile.mkdtemp()
+        try:
+            db_a = os.path.join(tmpdir, 'container_a.db').replace('\\', '/')
+            db_b = os.path.join(tmpdir, 'container_b.db').replace('\\', '/')
+
+            def make_container_app(sqlite_file):
+                from flask import Flask
+                from config import BASE_DIR
+                from app.models import db as models_db
+                from app.api import api_bp as _
+                c_app = Flask(
+                    'app',
+                    static_folder=os.path.join(BASE_DIR, 'static'),
+                    template_folder=os.path.join(BASE_DIR, 'templates'),
+                )
+                c_app.config.update(
+                    TESTING=True,
+                    SECRET_KEY='shared-vercel-secret',
+                    SQLALCHEMY_DATABASE_URI=f'sqlite:///{sqlite_file}',
+                    SQLALCHEMY_TRACK_MODIFICATIONS=False,
+                    SQLALCHEMY_ENGINE_OPTIONS={'poolclass': NullPool},
+                    RATE_LIMIT_ENABLED=False,
+                    FORCE_BLOB_SYNC_FOR_TEST=True,
+                    BLOB_ADAPTER=fake_blob,
+                )
+                models_db.init_app(c_app)
+                from app.api import api_bp
+                from app.main import main_bp
+                c_app.register_blueprint(api_bp, url_prefix='/api')
+                c_app.register_blueprint(main_bp)
+                bs_mod.register_blob_sync(c_app, models_db)
+                with c_app.app_context():
+                    models_db.create_all()
+                return c_app
+
+            bs_mod._loaded_blob_pathname = None
+            app_a = make_container_app(db_a)
+            client_a = app_a.test_client()
+
+            # Register user on Container A
+            reg = client_a.post('/api/auth/register', json={
+                'username': 'lin',
+                'password': 'password123',
+                'display_name': 'Lin',
+            })
+            self.assertEqual(reg.status_code, 201)
+            self.assertEqual(len(fake_blob.files), 1, 'Expected snapshot uploaded to Blob store')
+            cookie_header = reg.headers.get('Set-Cookie')
+            self.assertIsNotNone(cookie_header)
+            cookie_name, cookie_val = cookie_header.split(';', 1)[0].split('=', 1)
+
+            # Simulate cold Container B with its own isolated empty SQLite file!
+            bs_mod._loaded_blob_pathname = None
+            app_b = make_container_app(db_b)
+            client_b = app_b.test_client()
+            client_b.set_cookie(cookie_name, cookie_val)
+
+            # Creating a calendar on Container B succeeds (no 401 Authentication required!)
+            create_cal = client_b.post('/api/calendars', json={'name': 'test', 'emoji': '🌿'})
+            self.assertEqual(create_cal.status_code, 201, create_cal.get_data(as_text=True))
+            self.assertEqual(create_cal.get_json()['name'], 'test')
+
+            # Container A now pulls the calendar created on Container B
+            client_a.set_cookie(cookie_name, cookie_val)
+            ws = client_a.get('/api/workspace')
+            self.assertEqual(ws.status_code, 200)
+            self.assertEqual(len(ws.get_json()['calendars']), 1)
+            self.assertEqual(ws.get_json()['calendars'][0]['name'], 'test')
+        finally:
+            import shutil
+            shutil.rmtree(tmpdir, ignore_errors=True)
 
     def test_vercel_serverless_entrypoint(self):
         import api.index as vercel_entry

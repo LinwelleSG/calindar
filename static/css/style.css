@@ -474,39 +474,9 @@ button {
     gap: 1rem;
 }
 
-.auth-demo-box {
-    margin-top: 1.25rem;
-    padding: 0.8rem;
-    border-radius: var(--radius-md);
-    background: var(--bg-app);
-    border: 1px dashed var(--border-strong);
-    display: flex;
-    flex-direction: column;
-    align-items: center;
-    gap: 0.55rem;
-}
-
-.demo-box-label {
-    font-size: 0.72rem;
-    font-weight: 700;
-    text-transform: uppercase;
-    letter-spacing: 0.06em;
-    color: var(--text-muted);
-}
-
-.demo-box-btns {
-    display: flex;
-    gap: 0.5rem;
-    width: 100%;
-}
-
-.demo-box-btns .btn {
-    flex: 1;
-}
-
 .auth-card-footer {
-    margin-top: 0.9rem;
-    padding-top: 0.85rem;
+    margin-top: 1.35rem;
+    padding-top: 0.9rem;
     border-top: 1px solid var(--border);
     display: flex;
     justify-content: center;

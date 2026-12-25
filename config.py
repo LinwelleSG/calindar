@@ -5,6 +5,7 @@ import tempfile
 from datetime import timedelta
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 from dotenv import load_dotenv
+from sqlalchemy.pool import NullPool
 
 load_dotenv()
 
@@ -50,6 +51,28 @@ def _has_external_postgres() -> bool:
     return raw.startswith(('postgres://', 'postgresql://', 'mysql://'))
 
 
+_UNSUPPORTED_PSYCOPG2_PARAMS = {
+    'supa',
+    'pgbouncer',
+    'schema',
+    'connection_limit',
+    'pool_timeout',
+    'statement_cache_size',
+}
+
+
+def _sanitize_postgres_uri(uri: str) -> str:
+    normalized = uri.replace('postgres://', 'postgresql://', 1) if uri.startswith('postgres://') else uri
+    parts = urlsplit(normalized)
+    if not parts.query:
+        return normalized
+    clean_pairs = [
+        (k, v) for k, v in parse_qsl(parts.query, keep_blank_values=True)
+        if k.lower() not in _UNSUPPORTED_PSYCOPG2_PARAMS
+    ]
+    return urlunsplit((parts.scheme, parts.netloc, parts.path, urlencode(clean_pairs), parts.fragment))
+
+
 def _load_or_create_secret_key() -> str:
     env_key = os.environ.get('SECRET_KEY', '').strip()
     placeholders = {
@@ -61,8 +84,6 @@ def _load_or_create_secret_key() -> str:
     if env_key not in placeholders:
         return env_key
 
-    # On stateless serverless platforms (Vercel), derive a deterministic fallback key
-    # across cold instances when SECRET_KEY is not yet configured in project env vars.
     if IS_VERCEL:
         seed = '|'.join([
             'calindar-vercel-fallback-v1',
@@ -91,28 +112,6 @@ def _load_or_create_secret_key() -> str:
     return generated
 
 
-_UNSUPPORTED_PSYCOPG2_PARAMS = {
-    'supa',
-    'pgbouncer',
-    'schema',
-    'connection_limit',
-    'pool_timeout',
-    'statement_cache_size',
-}
-
-
-def _sanitize_postgres_uri(uri: str) -> str:
-    normalized = uri.replace('postgres://', 'postgresql://', 1) if uri.startswith('postgres://') else uri
-    parts = urlsplit(normalized)
-    if not parts.query:
-        return normalized
-    clean_pairs = [
-        (k, v) for k, v in parse_qsl(parts.query, keep_blank_values=True)
-        if k.lower() not in _UNSUPPORTED_PSYCOPG2_PARAMS
-    ]
-    return urlunsplit((parts.scheme, parts.netloc, parts.path, urlencode(clean_pairs), parts.fragment))
-
-
 def _resolve_database_uri() -> str:
     raw = _raw_external_db_url()
     if raw:
@@ -127,14 +126,22 @@ def _resolve_database_uri() -> str:
     return 'sqlite:///' + os.path.join(WRITABLE_DIR, 'calindar.db').replace('\\', '/')
 
 
+def _resolve_engine_options() -> dict:
+    if IS_VERCEL and not _has_external_postgres():
+        # NullPool ensures SQLite file handles close immediately between serverless requests
+        # so Vercel Blob SQLite snapshot sync can atomically swap /tmp/calindar.db.
+        return {'poolclass': NullPool}
+    return {
+        'pool_pre_ping': True,
+        'pool_recycle': 280,
+    }
+
+
 class Config:
     SECRET_KEY = _load_or_create_secret_key()
     SQLALCHEMY_DATABASE_URI = _resolve_database_uri()
     SQLALCHEMY_TRACK_MODIFICATIONS = False
-    SQLALCHEMY_ENGINE_OPTIONS = {
-        'pool_pre_ping': True,
-        'pool_recycle': 280,
-    }
+    SQLALCHEMY_ENGINE_OPTIONS = _resolve_engine_options()
     MAX_CONTENT_LENGTH = 1 * 1024 * 1024  # 1 MB JSON payload limit
 
     SESSION_COOKIE_NAME = 'calindar_session'
@@ -146,19 +153,15 @@ class Config:
     CORS_ORIGINS = os.environ.get('CORS_ORIGINS', '*')
     RATE_LIMIT_ENABLED = True
     REALTIME_MODE = os.environ.get('REALTIME_MODE', 'polling' if IS_VERCEL else 'socketio')
-    ENABLE_DEMO_MODE = _env_bool('ENABLE_DEMO_MODE', True)
 
 
 class DevelopmentConfig(Config):
     DEBUG = True
-    ENABLE_DEMO_MODE = _env_bool('ENABLE_DEMO_MODE', True)
 
 
 class ProductionConfig(Config):
     DEBUG = False
     SESSION_COOKIE_SECURE = _env_bool('SESSION_COOKIE_SECURE', IS_VERCEL)
-    # On Vercel without an external DB attached yet, keep 1-click demo available unless overridden
-    ENABLE_DEMO_MODE = _env_bool('ENABLE_DEMO_MODE', IS_VERCEL and not _has_external_postgres())
 
 
 class TestingConfig(Config):
@@ -166,10 +169,10 @@ class TestingConfig(Config):
     DEBUG = False
     SECRET_KEY = 'test-secret-key-for-unit-tests'
     SQLALCHEMY_DATABASE_URI = 'sqlite:///:memory:'
+    SQLALCHEMY_ENGINE_OPTIONS = {}
     SESSION_COOKIE_SECURE = False
     RATE_LIMIT_ENABLED = True
     REALTIME_MODE = 'socketio'
-    ENABLE_DEMO_MODE = True
 
 
 config = {

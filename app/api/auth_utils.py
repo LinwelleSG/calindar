@@ -8,11 +8,7 @@ def get_session_user() -> User | None:
     user_id = session.get('user_id')
     if not user_id:
         return None
-    user = db.session.get(User, user_id)
-    if not user:
-        session.clear()
-        return None
-    return user
+    return db.session.get(User, user_id)
 
 
 def login_required(fn):

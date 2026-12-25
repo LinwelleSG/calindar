@@ -448,6 +448,12 @@
             }
             if (!res.ok) {
                 const msg = (data && data.error) ? data.error : `Request failed (${res.status})`;
+                if (res.status === 401 && this.user && !url.startsWith('/api/auth/')) {
+                    this.user = null;
+                    localStorage.removeItem('calindar_last_user');
+                    this.closeAllModals();
+                    this.showAuthView();
+                }
                 const err = new Error(msg);
                 err.status = res.status;
                 throw err;
@@ -570,19 +576,6 @@
             }
         }
 
-        async handleDemoLogin(persona = 'maya') {
-            try {
-                const res = await this.api('/api/auth/demo', {
-                    method: 'POST',
-                    body: { persona },
-                });
-                await this.enterWorkspace(res.user);
-                this.toast(`Viewing live partner demo as ${res.user.display_name}`, 'success');
-            } catch (err) {
-                this.toast(err.message, 'error');
-            }
-        }
-
         async handleLogout() {
             try {
                 await this.api('/api/auth/logout', { method: 'POST' });
@@ -658,16 +651,12 @@
 
         async refreshAllData() {
             try {
-                const [calendars, events, notes] = await Promise.all([
-                    this.api('/api/calendars'),
-                    this.api('/api/events'),
-                    this.api('/api/notes'),
-                ]);
-                this.calendars = calendars;
-                this.events = events;
-                this.notes = notes;
+                const bundle = await this.api('/api/workspace');
+                this.calendars = bundle.calendars || [];
+                this.events = bundle.events || [];
+                this.notes = bundle.notes || [];
 
-                for (const cal of calendars) {
+                for (const cal of this.calendars) {
                     if (Array.isArray(cal.online_user_ids)) {
                         this.presenceByCal[cal.id] = new Set(cal.online_user_ids);
                     }
@@ -2200,6 +2189,12 @@
             if (el) el.hidden = true;
         }
 
+        closeAllModals() {
+            document.querySelectorAll('.modal-backdrop').forEach(el => {
+                el.hidden = true;
+            });
+        }
+
         confirmDialog(title, message) {
             document.getElementById('confirmTitle').textContent = title;
             document.getElementById('confirmMessage').textContent = message;
@@ -2352,9 +2347,6 @@
             document.getElementById('tabRegister')?.addEventListener('click', () => this.switchAuthTab('register'));
             document.getElementById('loginForm')?.addEventListener('submit', (e) => this.handleLogin(e));
             document.getElementById('registerForm')?.addEventListener('submit', (e) => this.handleRegister(e));
-            document.querySelectorAll('[data-demo-persona]').forEach(btn => {
-                btn.addEventListener('click', () => this.handleDemoLogin(btn.dataset.demoPersona));
-            });
 
             document.getElementById('regUsername')?.addEventListener('input', () => {
                 clearTimeout(this.usernameCheckTimer);

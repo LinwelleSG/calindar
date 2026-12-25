@@ -7,7 +7,7 @@ from flask_socketio import SocketIO
 from sqlalchemy import event
 from sqlalchemy.engine import Engine
 from werkzeug.middleware.proxy_fix import ProxyFix
-from config import BASE_DIR, config
+from config import BASE_DIR, IS_VERCEL, config
 
 # Ensure accurate MIME types across Windows & minimal container registries
 # (Windows Registry often maps .js to text/plain, which browsers block under X-Content-Type-Options: nosniff)
@@ -23,15 +23,19 @@ socketio = SocketIO()
 
 @event.listens_for(Engine, 'connect')
 def _configure_sqlite_connection(dbapi_connection, _connection_record):
-    """Enable WAL concurrency, busy timeout, and foreign key cascades on SQLite."""
+    """Configure SQLite foreign keys, busy timeout, and journal mode."""
     module_name = type(dbapi_connection).__module__
     if 'sqlite' in module_name:
         cursor = dbapi_connection.cursor()
         cursor.execute('PRAGMA foreign_keys=ON;')
         cursor.execute('PRAGMA busy_timeout=5000;')
         try:
-            cursor.execute('PRAGMA journal_mode=WAL;')
-            cursor.execute('PRAGMA synchronous=NORMAL;')
+            if IS_VERCEL:
+                # Single-file rollback journal keeps /tmp/calindar.db self-contained for Blob sync
+                cursor.execute('PRAGMA journal_mode=DELETE;')
+            else:
+                cursor.execute('PRAGMA journal_mode=WAL;')
+                cursor.execute('PRAGMA synchronous=NORMAL;')
         except Exception:
             pass
         cursor.close()
@@ -77,6 +81,7 @@ def create_app(config_name: str | None = None) -> Flask:
 
     from app.api import api_bp
     from app.main import main_bp
+    from app.blob_sync import register_blob_sync
     from app.socket_events import register_socket_events
     from app.security import apply_security_headers, rate_limiter, verify_same_origin_for_mutations
 
@@ -88,6 +93,7 @@ def create_app(config_name: str | None = None) -> Flask:
     app.register_blueprint(main_bp)
 
     app.before_request(verify_same_origin_for_mutations)
+    register_blob_sync(app, db)
     app.after_request(apply_security_headers)
 
     with app.app_context():

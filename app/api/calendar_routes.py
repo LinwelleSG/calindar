@@ -3,6 +3,8 @@ from flask import Response, g, jsonify, request
 from app import socketio
 from app.models import (
     Calendar,
+    Event,
+    SharedNote,
     User,
     UserCalendar,
     db,
@@ -34,6 +36,42 @@ def _ics_escape(text: str) -> str:
         .replace('\r\n', '\\n')
         .replace('\n', '\\n')
     )
+
+
+@api_bp.route('/workspace', methods=['GET'])
+@login_required
+def get_workspace_bundle():
+    """Single-request bundle of calendars, events, and shared reminders."""
+    user: User = g.current_user
+    memberships = (
+        UserCalendar.query.filter_by(user_id=user.id)
+        .order_by(UserCalendar.joined_at.asc())
+        .all()
+    )
+    calendars = [_serialize_calendar(m.calendar, user.id) for m in memberships if m.calendar]
+    cal_ids = [c['id'] for c in calendars]
+
+    if cal_ids:
+        events = [
+            e.to_dict()
+            for e in Event.query.filter(Event.calendar_id.in_(cal_ids)).order_by(Event.start_time.asc()).all()
+        ]
+        notes = [
+            n.to_dict()
+            for n in SharedNote.query.filter(SharedNote.calendar_id.in_(cal_ids))
+            .order_by(SharedNote.completed.asc(), SharedNote.created_at.desc())
+            .all()
+        ]
+    else:
+        events = []
+        notes = []
+
+    return jsonify({
+        'user': user.to_dict(),
+        'calendars': calendars,
+        'events': events,
+        'notes': notes,
+    }), 200
 
 
 @api_bp.route('/calendars', methods=['GET'])

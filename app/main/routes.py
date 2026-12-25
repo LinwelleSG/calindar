@@ -2,14 +2,14 @@ import os
 from datetime import datetime, timezone
 from flask import current_app, jsonify, redirect, render_template, send_from_directory
 from . import main_bp
+from app.blob_sync import get_storage_mode
 from app.models import db, normalize_share_code
 
 
 @main_bp.route('/')
 def index():
-    enable_demo = bool(current_app.config.get('ENABLE_DEMO_MODE', False))
     realtime_mode = current_app.config.get('REALTIME_MODE', 'socketio')
-    return render_template('index.html', enable_demo=enable_demo, realtime_mode=realtime_mode)
+    return render_template('index.html', realtime_mode=realtime_mode)
 
 
 @main_bp.route('/join/<share_code>')
@@ -109,6 +109,7 @@ def health_check():
     return jsonify({
         'status': 'healthy' if code == 200 else 'degraded',
         'database': db_status,
+        'storage': get_storage_mode(current_app),
         'timestamp': datetime.now(timezone.utc).isoformat(),
-        'version': '2.1.0',
+        'version': '2.2.0',
     }), code
