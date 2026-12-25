@@ -458,7 +458,9 @@ class CalindarTestCase(unittest.TestCase):
         now_utc = utcnow_naive().replace(second=0, microsecond=0)
         now_local_utc8 = now_utc - timedelta(minutes=tz_off)  # UTC + 8 hours
 
-        # 1. Event with "No reminder" (-1) must NOT compute an occurrence trigger or send push
+        # 1. Event with "No reminder" (-1):
+        #    Alex (the partner!) immediately receives an "added event" notification,
+        #    while NO scheduled reminder trigger is created!
         no_rem_start = (now_local_utc8 + timedelta(minutes=5)).strftime('%Y-%m-%dT%H:%M:%S')
         no_rem_end = (now_local_utc8 + timedelta(minutes=65)).strftime('%Y-%m-%dT%H:%M:%S')
         ev_none_res = self.maya.post('/api/events', json={
@@ -472,10 +474,15 @@ class CalindarTestCase(unittest.TestCase):
         self.assertEqual(ev_none_res.status_code, 201)
         ev_none_obj = db.session.get(Event, ev_none_res.get_json()['id'])
         self.assertIsNone(next_event_occurrence(ev_none_obj, now_utc=now_utc))
-        self.assertEqual(len(delivered_pushes), 0)
+        self.assertEqual(len(delivered_pushes), 1)
+        self.assertEqual(delivered_pushes[0]['endpoint'], 'https://web.push.apple.com/alex-iphone-1')
+        self.assertEqual(delivered_pushes[0]['payload']['kind'], 'partner_event_created')
+        self.assertIn('Maya added "Quiet Reading"', delivered_pushes[0]['payload']['title'])
+        delivered_pushes.clear()
 
         # 2. Event starting in 30m locally (UTC+8) with 15m Reminder Alert:
-        #    Verify exact UTC trigger = now_utc + 15m (NOT shifted by 8 hours!)
+        #    Alex immediately receives the partner "added event" notification;
+        #    the timed 15m reminder is NOT due yet (exact UTC trigger = now_utc + 15m)
         future_start_local = now_local_utc8 + timedelta(minutes=30)
         future_end_local = future_start_local + timedelta(hours=1)
         ev_15_res = self.maya.post('/api/events', json={
@@ -493,8 +500,13 @@ class CalindarTestCase(unittest.TestCase):
         occ_local, occ_utc, trig_utc = next_event_occurrence(ev_15_obj, now_utc=now_utc)
         self.assertEqual(occ_utc, local_to_utc_naive(future_start_local, tz_off))
         self.assertEqual(trig_utc, now_utc + timedelta(minutes=15))
-        # Not due yet -> 0 pushes
-        self.assertEqual(len(delivered_pushes), 0)
+        # Only Alex's instant partner-event-added push fired so far (not the 15m reminder yet)
+        self.assertEqual(len(delivered_pushes), 1)
+        self.assertEqual(delivered_pushes[0]['endpoint'], 'https://web.push.apple.com/alex-iphone-1')
+        self.assertEqual(delivered_pushes[0]['payload']['kind'], 'partner_event_created')
+        self.assertIn('Maya added "Anniversary Dinner"', delivered_pushes[0]['payload']['title'])
+        self.assertIn('📍 Osteria', delivered_pushes[0]['payload']['body'])
+        delivered_pushes.clear()
 
         # User edits Reminder Alert from 15 minutes before -> 5 minutes before:
         upd_res = self.maya.put(f'/api/events/{ev_15_id}', json={'reminder_minutes': 5})
@@ -543,8 +555,11 @@ class CalindarTestCase(unittest.TestCase):
             'tz_offset_minutes': tz_off,
         })
         self.assertEqual(ev_zero_res.status_code, 201)
-        self.assertEqual(len(delivered_pushes), 2)
-        self.assertIn('Call Each Other', delivered_pushes[0]['payload']['title'])
+        # 1 partner-added push to Maya + 2 immediate "At time of event" pushes (Maya & Alex) = 3
+        self.assertEqual(len(delivered_pushes), 3)
+        self.assertEqual(delivered_pushes[0]['payload']['kind'], 'partner_event_created')
+        self.assertIn('Alex added "Call Each Other"', delivered_pushes[0]['payload']['title'])
+        self.assertIn('Call Each Other', delivered_pushes[1]['payload']['title'])
         delivered_pushes.clear()
 
         # 4. Timed Shared Reminder (SharedNote) in UTC+8 dispatches to both partners via sweep/queue

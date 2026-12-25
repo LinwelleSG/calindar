@@ -10,7 +10,11 @@ from app.models import (
     db,
     utcnow_naive,
 )
-from app.push_service import schedule_event_reminder, schedule_note_reminder
+from app.push_service import (
+    notify_partners_event_added,
+    schedule_event_reminder,
+    schedule_note_reminder,
+)
 from . import api_bp
 from .auth_utils import login_required, parse_local_datetime, require_calendar_access
 
@@ -156,6 +160,7 @@ def create_event():
     db.session.add(event)
     db.session.commit()
 
+    notify_partners_event_added(event, actor_id=user.id, actor_display_name=user.display_name)
     schedule_event_reminder(event)
 
     payload = event.to_dict()

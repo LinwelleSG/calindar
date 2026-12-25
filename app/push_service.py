@@ -249,12 +249,57 @@ def send_web_push_to_subscriptions(subscriptions: list[PushSubscription], payloa
     return delivered
 
 
-def get_calendar_member_subscriptions(calendar_id: int) -> list[PushSubscription]:
-    member_rows = UserCalendar.query.filter_by(calendar_id=calendar_id).all()
+def get_calendar_member_subscriptions(calendar_id: int, exclude_user_id: int | None = None) -> list[PushSubscription]:
+    query = UserCalendar.query.filter_by(calendar_id=calendar_id)
+    if exclude_user_id is not None:
+        query = query.filter(UserCalendar.user_id != exclude_user_id)
+    member_rows = query.all()
     user_ids = [m.user_id for m in member_rows]
     if not user_ids:
         return []
     return PushSubscription.query.filter(PushSubscription.user_id.in_(user_ids)).all()
+
+
+def build_partner_event_added_payload(event: Event, actor_display_name: str) -> dict:
+    cal = db.session.get(Calendar, event.calendar_id)
+    cal_emoji = (cal.emoji if cal and cal.emoji else '💑').strip()
+    cal_name = cal.name if cal else 'Shared Calendar'
+
+    start_date_str = event.start_time.strftime('%b %d')
+    end_date_str = event.end_time.strftime('%b %d')
+    same_day = event.start_time.date() == event.end_time.date()
+
+    if event.all_day:
+        when_str = f'{start_date_str} · All day' if same_day else f'{start_date_str} – {end_date_str} · All day'
+    elif same_day:
+        when_str = f'{start_date_str}, {_format_local_clock(event.start_time)} – {_format_local_clock(event.end_time)}'
+    else:
+        when_str = (
+            f'{start_date_str}, {_format_local_clock(event.start_time)} – '
+            f'{end_date_str}, {_format_local_clock(event.end_time)}'
+        )
+
+    parts = [when_str, cal_name]
+    if event.location:
+        parts.append(f'📍 {event.location}')
+
+    return {
+        'title': f'{cal_emoji} {actor_display_name} added "{event.title}"',
+        'body': ' · '.join(parts),
+        'tag': f'calindar-partner-new-ev-{event.id}',
+        'url': '/',
+        'event_id': event.id,
+        'kind': 'partner_event_created',
+    }
+
+
+def notify_partners_event_added(event: Event, actor_id: int, actor_display_name: str, app: Flask | None = None) -> int:
+    """Send an instant Web Push notification to all other members of the shared calendar when an event is added."""
+    partner_subs = get_calendar_member_subscriptions(event.calendar_id, exclude_user_id=actor_id)
+    if not partner_subs:
+        return 0
+    payload = build_partner_event_added_payload(event, actor_display_name)
+    return send_web_push_to_subscriptions(partner_subs, payload, app=app)
 
 
 def _already_dispatched(dispatch_key: str) -> bool:

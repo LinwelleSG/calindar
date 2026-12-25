@@ -237,6 +237,9 @@
             this.pushDevices = [];
             this.hasMobileDeviceSubscribed = false;
             this.lastPushError = '';
+            this.knownEventIds = new Set();
+            this.initializedKnownEvents = false;
+            this.seenPartnerEventNotifs = new Set();
 
             this.deferredInstallPrompt = null;
             this.pendingShortcutAction = null;
@@ -299,6 +302,14 @@
                     const p = msg.payload;
                     if (p.dispatch_key) {
                         this.markReminderFired(p.dispatch_key);
+                    }
+                    if (p.kind === 'partner_event_created' && p.event_id) {
+                        const evId = Number(p.event_id);
+                        this.seenPartnerEventNotifs.add(evId);
+                        this.knownEventIds.add(evId);
+                        if (this.user && navigator.onLine) {
+                            this.refreshAllData().catch(() => {});
+                        }
                     }
                     this.toast(p.body || 'Reminder time reached', 'reminder', p.title || '🔔 Reminder', 9500);
                     this.playSoftChime();
@@ -1122,6 +1133,9 @@
             this.notes = [];
             this.pushSubscribedOnDevice = false;
             this.pushEndpoint = null;
+            this.knownEventIds.clear();
+            this.initializedKnownEvents = false;
+            this.seenPartnerEventNotifs.clear();
             this.closeMobileDrawers();
             this.showAuthView();
             this.toast('Signed out', 'info');
@@ -1209,6 +1223,37 @@
                         this.presenceByCal[cal.id] = new Set(cal.online_user_ids);
                     }
                 }
+
+                // Notify partner in foreground polling mode when new events arrive from a partner
+                if (!this.initializedKnownEvents) {
+                    this.knownEventIds = new Set(this.events.map(e => e.id));
+                    this.initializedKnownEvents = true;
+                } else {
+                    for (const ev of this.events) {
+                        if (!this.knownEventIds.has(ev.id)) {
+                            this.knownEventIds.add(ev.id);
+                            if (
+                                ev.created_by_id &&
+                                ev.created_by_id !== this.user?.id &&
+                                !this.seenPartnerEventNotifs.has(ev.id)
+                            ) {
+                                this.seenPartnerEventNotifs.add(ev.id);
+                                const actorName = ev.creator?.display_name || 'Your partner';
+                                const st = parseLocalISO(ev.start_time);
+                                const whenStr = st ? this.describeRelativeDate(st, Boolean(ev.all_day)) : '';
+                                const body = [whenStr, ev.calendar_name || 'Shared Calendar']
+                                    .filter(Boolean)
+                                    .join(' · ');
+                                this.fireAlert(
+                                    `${ev.calendar_emoji || '💑'} ${actorName} added "${ev.title}"`,
+                                    body,
+                                    `calindar-partner-new-ev-${ev.id}`
+                                );
+                            }
+                        }
+                    }
+                }
+
                 this.saveOfflineSnapshot();
             } catch (err) {
                 const snap = this.user ? this.loadOfflineSnapshot(this.user.id) : null;
@@ -1308,9 +1353,18 @@
 
             this.socket.on('event_created', (data) => {
                 if (!data || !data.event) return;
+                this.knownEventIds.add(data.event.id);
                 this.upsertEventLocal(data.event);
-                if (data.actor_id !== this.user?.id) {
-                    this.toast(`${data.actor_name || 'Partner'} added "${data.event.title}"`, 'info');
+                if (data.actor_id !== this.user?.id && !this.seenPartnerEventNotifs.has(data.event.id)) {
+                    this.seenPartnerEventNotifs.add(data.event.id);
+                    const st = parseLocalISO(data.event.start_time);
+                    const whenStr = st ? this.describeRelativeDate(st, Boolean(data.event.all_day)) : '';
+                    const body = [whenStr, data.event.calendar_name || 'Shared Calendar'].filter(Boolean).join(' · ');
+                    this.fireAlert(
+                        `${data.event.calendar_emoji || '💑'} ${data.actor_name || 'Partner'} added "${data.event.title}"`,
+                        body,
+                        `calindar-partner-new-ev-${data.event.id}`
+                    );
                 }
             });
 

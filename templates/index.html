@@ -651,20 +651,19 @@
                     </label>
                 </div>
 
-                <div class="field-row">
-                    <div class="field">
-                        <label for="eventStartDate">Starts</label>
-                        <div class="datetime-split">
-                            <input type="date" id="eventStartDate" required>
-                            <input type="time" id="eventStartTime" value="19:00">
-                        </div>
+                <div class="field">
+                    <label for="eventStartDate">Starts</label>
+                    <div class="datetime-split">
+                        <input type="date" id="eventStartDate" required>
+                        <input type="time" id="eventStartTime" value="19:00">
                     </div>
-                    <div class="field">
-                        <label for="eventEndDate">Ends</label>
-                        <div class="datetime-split">
-                            <input type="date" id="eventEndDate" required>
-                            <input type="time" id="eventEndTime" value="20:30">
-                        </div>
+                </div>
+
+                <div class="field">
+                    <label for="eventEndDate">Ends</label>
+                    <div class="datetime-split">
+                        <input type="date" id="eventEndDate" required>
+                        <input type="time" id="eventEndTime" value="20:30">
                     </div>
                 </div>
 
@@ -678,10 +677,6 @@
                             <option value="monthly">Every month</option>
                             <option value="yearly">Every year (Anniversary / Birthday)</option>
                         </select>
-                    </div>
-                    <div class="field" id="recurrenceUntilField" hidden>
-                        <label for="eventRecurrenceUntil">Repeat Until (optional)</label>
-                        <input type="date" id="eventRecurrenceUntil">
                     </div>
                     <div class="field">
                         <label for="eventReminderSelect">Reminder Alert</label>
@@ -699,6 +694,11 @@
                         </select>
                         <div id="reminderPreviewHint" class="field-hint reminder-preview-hint"></div>
                     </div>
+                </div>
+
+                <div class="field" id="recurrenceUntilField" hidden>
+                    <label for="eventRecurrenceUntil">Repeat Until (optional)</label>
+                    <input type="date" id="eventRecurrenceUntil">
                 </div>
 
                 <div class="field">
