@@ -13,9 +13,11 @@ from app.models import (
     normalize_share_code,
 )
 from app.socket_events import get_online_user_ids
+from app.push_service import maybe_sweep_on_request
 from app.security import rate_limit
 from . import api_bp
 from .auth_utils import get_membership, login_required, require_calendar_access
+from .push_routes import serialize_user_devices
 
 CALENDAR_COLORS = {'#C86D51', '#4E7A65', '#7C5C8A', '#3D7A99', '#C98A3B', '#B85C74'}
 CALENDAR_EMOJIS = {'💑', '🗓️', '🏡', '✈️', '🎉', '🌿', '🌙', '☕', '💼', '🐾'}
@@ -67,7 +69,10 @@ def get_workspace_bundle():
         events = []
         notes = []
 
-    push_count = PushSubscription.query.filter_by(user_id=user.id).count()
+    #Opportunistically dispatch any due reminders across all subscribed devices
+    maybe_sweep_on_request(current_app._get_current_object())
+
+    devices = serialize_user_devices(user.id)
 
     return jsonify({
         'user': user.to_dict(),
@@ -75,7 +80,9 @@ def get_workspace_bundle():
         'events': events,
         'notes': notes,
         'vapid_public_key': current_app.config.get('VAPID_PUBLIC_KEY', ''),
-        'subscribed_devices': push_count,
+        'subscribed_devices': len(devices),
+        'push_devices': devices,
+        'has_mobile_device': any(d['is_mobile'] for d in devices),
     }), 200
 
 

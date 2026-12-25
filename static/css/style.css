@@ -2340,6 +2340,36 @@ button {
     line-height: 1.4;
 }
 
+.notif-devices-section {
+    display: flex;
+    flex-direction: column;
+    gap: 0.45rem;
+}
+
+.notif-devices-list {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.4rem;
+}
+
+.notif-device-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.38rem;
+    padding: 0.32rem 0.65rem;
+    border-radius: 99px;
+    background: var(--bg-subtle);
+    border: 1px solid var(--border);
+    font-size: 0.78rem;
+    font-weight: 600;
+    color: var(--text-main);
+}
+
+.notif-device-chip.this-device {
+    border-color: var(--sage);
+    background: rgba(78, 122, 101, 0.14);
+}
+
 .notif-modal-actions {
     display: flex;
     flex-direction: column;

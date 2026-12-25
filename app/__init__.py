@@ -1,3 +1,4 @@
+import hashlib
 import logging
 import mimetypes
 import os
@@ -112,15 +113,27 @@ def create_app(config_name: str | None = None) -> Flask:
     from app.push_service import start_local_reminder_worker
     start_local_reminder_worker(app)
 
+    _hash_cache: dict[str, tuple[float, int, str]] = {}
+
     @app.template_filter('cache_bust')
     def cache_bust_filter(filename: str) -> str:
+        """Return a content-addressed `/static/v/<sha256>/<filename>` URL so Vercel's fixed mtime=1540000000 never serves stale cached JS/CSS on phones."""
+        clean_rel = filename.lstrip('/')
+        if clean_rel.startswith('static/'):
+            clean_rel = clean_rel[len('static/'):]
         try:
-            file_path = os.path.join(app.static_folder, filename.replace('/', os.sep))
-            if os.path.exists(file_path):
-                return f'{filename}?v={int(os.path.getmtime(file_path))}'
+            file_path = os.path.join(app.static_folder, clean_rel.replace('/', os.sep))
+            st = os.stat(file_path)
+            cached = _hash_cache.get(file_path)
+            if cached and cached[0] == st.st_mtime and cached[1] == st.st_size:
+                digest = cached[2]
+            else:
+                with open(file_path, 'rb') as fp:
+                    digest = hashlib.sha256(fp.read()).hexdigest()[:12]
+                _hash_cache[file_path] = (st.st_mtime, st.st_size, digest)
+            return f'/static/v/{digest}/{clean_rel}'
         except OSError:
-            pass
-        return f'{filename}?v={int(time.time())}'
+            return f'/static/{clean_rel}?v={int(time.time())}'
 
     @app.errorhandler(404)
     def handle_404(err):

@@ -25,7 +25,7 @@
     <link href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.5.1/css/all.min.css" rel="stylesheet">
     <link href="{{ url_for('static', filename='css/style.css') | cache_bust }}" rel="stylesheet">
 </head>
-<body data-realtime="{{ realtime_mode | default('socketio') }}">
+<body data-realtime="{{ realtime_mode | default('socketio') }}" data-vapid-key="{{ vapid_public_key | default('') }}">
     <!-- Toast Container -->
     <div id="toastContainer" class="toast-container" aria-live="polite"></div>
 
@@ -788,8 +788,12 @@
                     <span id="notifStatusBadge" class="notif-status-pill">Checking...</span>
                     <p id="notifStatusDesc" class="modal-lead"></p>
                 </div>
+                <div id="notifDevicesSection" class="notif-devices-section">
+                    <span class="space-label">Connected Devices on Your Account</span>
+                    <div id="notifDevicesList" class="notif-devices-list"></div>
+                </div>
                 <div id="notifIosHint" class="notif-ios-hint" hidden>
-                    <strong>iPhone &amp; iPad Note:</strong> Apple requires adding Calindar to your Home Screen (<em>Safari Share → Add to Home Screen</em>) to deliver lock-screen push notifications.
+                    <strong>iPhone &amp; iPad Required Step:</strong> Apple only allows background push notifications for Home Screen apps. Open Calindar in <strong>Safari</strong> → tap <strong>Share</strong> → <strong>Add to Home Screen</strong>, then open Calindar from your Home Screen icon.
                 </div>
                 <div class="notif-modal-actions">
                     <button type="button" id="notifModalToggleBtn" class="btn btn-primary btn-block">
@@ -798,7 +802,7 @@
                     </button>
                     <button type="button" id="sendTestPushBtn" class="btn btn-subtle btn-block">
                         <i class="fa-regular fa-paper-plane"></i>
-                        <span>Send Test Alert to My Phone</span>
+                        <span>Send Test Alert</span>
                     </button>
                 </div>
             </div>
@@ -818,9 +822,9 @@
             <div class="modal-body">
                 <p class="modal-lead">Add Calindar to your Home Screen to unlock lock-screen reminder notifications, full-screen app mode, and offline schedule access:</p>
                 <ol class="ios-steps">
-                    <li>Tap the <strong>Share</strong> button <i class="fa-solid fa-arrow-up-from-bracket"></i> in Safari's toolbar.</li>
-                    <li>Scroll down and tap <strong>Add to Home Screen</strong> <i class="fa-regular fa-square-plus"></i>.</li>
-                    <li>Tap <strong>Add</strong> in the top-right corner.</li>
+                    <li>Open <strong>calindar-by-lin.vercel.app</strong> in <strong>Safari</strong> and tap the <strong>Share</strong> button <i class="fa-solid fa-arrow-up-from-bracket"></i>.</li>
+                    <li>Scroll down and tap <strong>Add to Home Screen</strong> <i class="fa-regular fa-square-plus"></i>, then tap <strong>Add</strong>.</li>
+                    <li>Open <strong>Calindar</strong> from your Home Screen icon and tap <strong>Enable Alerts</strong>.</li>
                 </ol>
                 <div class="modal-foot">
                     <button type="button" class="btn btn-primary btn-block" data-close="iosInstallModal">Got It</button>

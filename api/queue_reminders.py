@@ -18,7 +18,6 @@ _strong_handlers = []
 _reg_lock = threading.Lock()
 
 
-# Untyped `payload` parameter avoids optional pydantic dependency in vercel-queue
 @subscribe(topic=REMINDER_QUEUE_TOPIC)
 def _default_reminder_subscriber(payload):
     process_queue_message(payload, _flask_app)
@@ -45,7 +44,6 @@ def _ensure_consumer_group_registered(headers_dict: dict[str, str]) -> None:
         _registered_groups.add(cg)
 
 
-# Dedicated WSGI consumer invoked privately by Vercel Queues (queue/v2beta)
 app = Flask(__name__)
 
 
@@ -53,6 +51,11 @@ app = Flask(__name__)
 @app.route('/<path:path>', methods=['POST'])
 def queue_callback(path: str):
     hdrs = dict(request.headers)
+    print(
+        f'[calindar-push] queue_callback_received topic={hdrs.get("ce-vqstopic") or hdrs.get("Ce-Vqstopic")} '
+        f'cg={hdrs.get("ce-vqsconsumergroup") or hdrs.get("Ce-Vqsconsumergroup")}',
+        flush=True,
+    )
     set_headers(hdrs)
     _ensure_consumer_group_registered(hdrs)
     accept_and_handle(request.get_data(), hdrs)

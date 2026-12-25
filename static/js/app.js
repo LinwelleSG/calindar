@@ -230,10 +230,13 @@
             this.usernameCheckTimer = null;
             this.joinPreviewTimer = null;
 
-            this.vapidPublicKey = '';
+            this.vapidPublicKey = document.body?.dataset?.vapidKey || '';
             this.pushSubscribedOnDevice = false;
             this.pushEndpoint = null;
             this.subscribedDevicesCount = 0;
+            this.pushDevices = [];
+            this.hasMobileDeviceSubscribed = false;
+            this.lastPushError = '';
 
             this.deferredInstallPrompt = null;
             this.pendingShortcutAction = null;
@@ -280,8 +283,12 @@
         isDevicePushActive() {
             const muted = localStorage.getItem('calindar_notif_muted') === '1';
             if (muted) return false;
-            if (this.pushSubscribedOnDevice) return true;
-            return ('Notification' in window) && Notification.permission === 'granted';
+            return Boolean(this.pushSubscribedOnDevice);
+        }
+
+        isMobileDeviceClient() {
+            const ua = window.navigator.userAgent || '';
+            return /Android|iPhone|iPad|iPod|Mobile/i.test(ua) || this.isIosDevice();
         }
 
         initServiceWorkerMessages() {
@@ -293,25 +300,37 @@
                     if (p.dispatch_key) {
                         this.markReminderFired(p.dispatch_key);
                     }
-                    // Service Worker already displayed the OS/phone notification; show chime + toast in open view
                     this.toast(p.body || 'Reminder time reached', 'reminder', p.title || '🔔 Reminder', 9500);
                     this.playSoftChime();
                 }
             });
         }
 
-        async getSwRegistration() {
+        async waitForActiveSwRegistration() {
             if (!('serviceWorker' in navigator)) return null;
-            try {
-                let reg = await navigator.serviceWorker.getRegistration('/');
-                if (!reg) {
-                    reg = await navigator.serviceWorker.register('/sw.js', { scope: '/' });
-                }
-                await navigator.serviceWorker.ready;
-                return (await navigator.serviceWorker.getRegistration('/')) || reg;
-            } catch {
-                return null;
+            let reg = await navigator.serviceWorker.getRegistration('/');
+            if (!reg) {
+                reg = await navigator.serviceWorker.register('/sw.js', { scope: '/' });
             }
+            if (reg.waiting) {
+                reg.waiting.postMessage({ type: 'SKIP_WAITING' });
+            }
+            if (!reg.active) {
+                const worker = reg.installing || reg.waiting;
+                if (worker) {
+                    await new Promise((resolve) => {
+                        const timer = setTimeout(resolve, 5000);
+                        worker.addEventListener('statechange', () => {
+                            if (worker.state === 'activated' || worker.state === 'redundant') {
+                                clearTimeout(timer);
+                                resolve();
+                            }
+                        });
+                    });
+                }
+                reg = (await navigator.serviceWorker.ready) || reg;
+            }
+            return (await navigator.serviceWorker.getRegistration('/')) || reg;
         }
 
         async ensureVapidKey() {
@@ -325,6 +344,75 @@
             return this.vapidPublicKey;
         }
 
+        reportClientPushError(stage, err) {
+            if (!this.user) return;
+            this.api('/api/push/client-log', {
+                method: 'POST',
+                body: {
+                    stage,
+                    error_name: err?.name || 'Error',
+                    error_message: err?.message || String(err || ''),
+                    standalone: this.isStandaloneMode(),
+                },
+            }).catch(() => {});
+        }
+
+        async subscribePushManagerCleanly(reg, pubKey) {
+            const desiredKey = urlBase64ToUint8Array(pubKey);
+            let sub = await reg.pushManager.getSubscription();
+
+            if (sub && sub.options && sub.options.applicationServerKey) {
+                const existingKey = new Uint8Array(sub.options.applicationServerKey);
+                let sameKey = existingKey.length === desiredKey.length;
+                if (sameKey) {
+                    for (let i = 0; i < desiredKey.length; i++) {
+                        if (existingKey[i] !== desiredKey[i]) {
+                            sameKey = false;
+                            break;
+                        }
+                    }
+                }
+                if (!sameKey) {
+                    await sub.unsubscribe().catch(() => {});
+                    sub = null;
+                }
+            }
+
+            if (!sub) {
+                try {
+                    sub = await reg.pushManager.subscribe({
+                        userVisibleOnly: true,
+                        applicationServerKey: desiredKey,
+                    });
+                } catch (err) {
+                    // Retry once after clearing any corrupted/stale push registration
+                    const stale = await reg.pushManager.getSubscription().catch(() => null);
+                    if (stale) {
+                        await stale.unsubscribe().catch(() => {});
+                    }
+                    sub = await reg.pushManager.subscribe({
+                        userVisibleOnly: true,
+                        applicationServerKey: desiredKey,
+                    });
+                    if (!sub) throw err;
+                }
+            }
+            return sub;
+        }
+
+        applyServerPushDevices(res) {
+            if (!res) return;
+            if (typeof res.subscribed_devices === 'number') {
+                this.subscribedDevicesCount = res.subscribed_devices;
+            }
+            if (Array.isArray(res.devices)) {
+                this.pushDevices = res.devices;
+            }
+            if (typeof res.has_mobile_device === 'boolean') {
+                this.hasMobileDeviceSubscribed = res.has_mobile_device;
+            }
+        }
+
         updateBellUI() {
             const active = this.isDevicePushActive();
             for (const id of ['notifToggleBtn', 'mobileBellBtn']) {
@@ -335,7 +423,7 @@
                     ? '<i class="fa-solid fa-bell"></i>'
                     : '<i class="fa-regular fa-bell"></i>';
                 btn.title = active
-                    ? 'Reminder alerts active on this device (tap to test or manage)'
+                    ? 'Lock-screen push alerts active on this device'
                     : 'Tap to enable phone & device reminder notifications';
             }
         }
@@ -360,33 +448,40 @@
             const descEl = document.getElementById('pushPromptDesc');
             const actionBtn = document.getElementById('pushPromptActionBtn');
 
-            if (this.isIosSafari() && !('PushManager' in window)) {
+            if (this.isIosDevice() && !this.isStandaloneMode()) {
                 titleEl.textContent = 'Add to Home Screen for iPhone Lock-Screen Alerts';
-                descEl.textContent = 'Tap Share → Add to Home Screen in Safari to unlock iOS background push reminders.';
+                descEl.textContent = 'Open in Safari → tap Share → Add to Home Screen, then open Calindar from your Home Screen icon.';
                 actionBtn.textContent = 'How to Enable';
                 banner.hidden = false;
                 return;
             }
 
             if ('Notification' in window && Notification.permission === 'denied') {
-                banner.hidden = true;
+                titleEl.textContent = 'Notifications Blocked in Browser Settings';
+                descEl.textContent = 'Allow Notifications for Calindar in your phone/browser Settings so Reminder Alerts can ring.';
+                actionBtn.textContent = 'Details';
+                banner.hidden = false;
                 return;
             }
 
             titleEl.textContent = 'Enable Phone & Lock-Screen Reminder Alerts';
-            descEl.textContent = 'Turn on push alerts so your phone rings at the exact Reminder Alert time — even when locked.';
+            descEl.textContent = 'Tap Enable Alerts once on this device so your phone rings at the exact Reminder Alert time — even when locked.';
             actionBtn.textContent = 'Enable Alerts';
             banner.hidden = false;
         }
 
         async handlePushPromptAction() {
-            if (this.isIosSafari() && !('PushManager' in window)) {
+            if (this.isIosDevice() && !this.isStandaloneMode()) {
                 this.openModal('iosInstallModal');
+                return;
+            }
+            if ('Notification' in window && Notification.permission === 'denied') {
+                this.openNotifModal();
                 return;
             }
             const ok = await this.enablePushOnThisDevice();
             if (ok) {
-                this.toast('Phone & lock-screen Reminder Alerts enabled!', 'success');
+                this.toast('Lock-screen Reminder Alerts enabled on this device!', 'success');
             }
         }
 
@@ -400,118 +495,169 @@
                 return;
             }
 
-            if (!('serviceWorker' in navigator) || !('PushManager' in window) || !('Notification' in window)) {
+            if (this.isIosDevice() && !this.isStandaloneMode()) {
+                this.pushSubscribedOnDevice = false;
+                this.updateBellUI();
+                this.updatePushPromptBanner();
+                return;
+            }
+
+            if (!('serviceWorker' in navigator) || !('Notification' in window)) {
                 this.updateBellUI();
                 this.updatePushPromptBanner();
                 return;
             }
 
             try {
-                const reg = await this.getSwRegistration();
-                if (!reg || !reg.pushManager) return;
+                const reg = await this.waitForActiveSwRegistration();
+                if (!reg || !reg.pushManager) {
+                    this.updateBellUI();
+                    this.updatePushPromptBanner();
+                    return;
+                }
 
                 let sub = await reg.pushManager.getSubscription();
                 if (!sub && Notification.permission === 'granted') {
                     const pubKey = await this.ensureVapidKey();
                     if (pubKey) {
-                        sub = await reg.pushManager.subscribe({
-                            userVisibleOnly: true,
-                            applicationServerKey: urlBase64ToUint8Array(pubKey),
-                        });
+                        sub = await this.subscribePushManagerCleanly(reg, pubKey);
                     }
                 }
 
                 if (sub) {
                     const res = await this.api('/api/push/subscribe', {
                         method: 'POST',
-                        body: { subscription: sub.toJSON() },
+                        body: {
+                            subscription: sub.toJSON(),
+                            device_ua: navigator.userAgent,
+                        },
                     });
                     this.pushSubscribedOnDevice = true;
                     this.pushEndpoint = sub.endpoint;
-                    this.subscribedDevicesCount = res?.subscribed_devices || 1;
+                    this.lastPushError = '';
+                    this.applyServerPushDevices(res);
                 }
-            } catch {
-                // Keep foreground fallback active if PushManager isn't ready yet
+            } catch (err) {
+                this.reportClientPushError('auto_sync', err);
             }
 
             this.updateBellUI();
             this.updatePushPromptBanner();
+            this.refreshNotifModalUI();
         }
 
         async enablePushOnThisDevice({ silentIfUnsupported = false } = {}) {
-            if (this.isIosSafari() && !('PushManager' in window)) {
+            this.lastPushError = '';
+
+            // 1. iPhone / iPad non-Home-Screen tab check (Apple iOS requires Home Screen PWA for Web Push)
+            if (this.isIosDevice() && !this.isStandaloneMode()) {
                 if (!silentIfUnsupported) {
                     this.openModal('iosInstallModal');
                 }
                 return false;
             }
 
-            if (!('Notification' in window)) {
+            // 2. Secure context check (HTTPS or localhost required by W3C Push API)
+            if (!window.isSecureContext) {
+                this.lastPushError = 'Phone Web Push requires opening https://calindar-by-lin.vercel.app over HTTPS.';
                 if (!silentIfUnsupported) {
-                    this.toast('System notifications are unavailable in this browser — in-app alerts remain active.', 'info');
+                    this.toast(this.lastPushError, 'error');
                 }
+                this.refreshNotifModalUI();
                 return false;
             }
 
+            if (!('Notification' in window)) {
+                this.lastPushError = 'Notifications API is unavailable in this browser. On iPhone, open from your Home Screen icon; on Android, use Chrome.';
+                if (!silentIfUnsupported) {
+                    this.toast(this.lastPushError, 'error');
+                }
+                this.refreshNotifModalUI();
+                return false;
+            }
+
+            // 3. Request permission IMMEDIATELY (zero awaits beforehand to preserve mobile user-gesture activation!)
             let perm = Notification.permission;
             if (perm === 'default') {
                 try {
                     perm = await Notification.requestPermission();
-                } catch {
+                } catch (err) {
+                    this.reportClientPushError('request_permission', err);
                     perm = Notification.permission;
                 }
             }
 
             if (perm !== 'granted') {
+                this.lastPushError = 'Notifications are blocked in your phone or browser Settings. Allow Notifications for Calindar, then try again.';
                 this.updateBellUI();
                 this.updatePushPromptBanner();
                 this.refreshNotifModalUI();
                 if (!silentIfUnsupported) {
-                    this.toast('Notifications are blocked — enable Notifications for Calindar in your phone/browser Settings.', 'error');
+                    this.toast(this.lastPushError, 'error');
                 }
                 return false;
             }
 
             localStorage.setItem('calindar_notif_muted', '0');
 
-            if ('serviceWorker' in navigator && 'PushManager' in window) {
-                try {
-                    const pubKey = await this.ensureVapidKey();
-                    const reg = await this.getSwRegistration();
-                    if (reg && reg.pushManager && pubKey) {
-                        let sub = await reg.pushManager.getSubscription();
-                        if (!sub) {
-                            sub = await reg.pushManager.subscribe({
-                                userVisibleOnly: true,
-                                applicationServerKey: urlBase64ToUint8Array(pubKey),
-                            });
-                        }
-                        if (sub) {
-                            const res = await this.api('/api/push/subscribe', {
-                                method: 'POST',
-                                body: { subscription: sub.toJSON() },
-                            });
-                            this.pushSubscribedOnDevice = true;
-                            this.pushEndpoint = sub.endpoint;
-                            this.subscribedDevicesCount = res?.subscribed_devices || 1;
-                        }
-                    }
-                } catch {
-                    // Permission is still granted for foreground/SW notifications
-                }
+            // 4. Register real Web Push endpoint with Service Worker + VAPID
+            if (!('serviceWorker' in navigator)) {
+                this.lastPushError = 'Service Workers are disabled in this browser mode (check Private/Incognito mode).';
+                if (!silentIfUnsupported) this.toast(this.lastPushError, 'error');
+                this.refreshNotifModalUI();
+                return false;
             }
 
-            this.updateBellUI();
-            this.updatePushPromptBanner();
-            this.refreshNotifModalUI();
-            return true;
+            try {
+                const pubKey = await this.ensureVapidKey();
+                if (!pubKey) {
+                    throw new Error('Server VAPID key unavailable');
+                }
+                const reg = await this.waitForActiveSwRegistration();
+                if (!reg || !reg.pushManager) {
+                    throw new Error('PushManager unavailable in this browser');
+                }
+
+                const sub = await this.subscribePushManagerCleanly(reg, pubKey);
+                const res = await this.api('/api/push/subscribe', {
+                    method: 'POST',
+                    body: {
+                        subscription: sub.toJSON(),
+                        device_ua: navigator.userAgent,
+                    },
+                });
+                this.pushSubscribedOnDevice = true;
+                this.pushEndpoint = sub.endpoint;
+                this.lastPushError = '';
+                this.applyServerPushDevices(res);
+                this.updateBellUI();
+                this.updatePushPromptBanner();
+                this.refreshNotifModalUI();
+                return true;
+            } catch (err) {
+                this.pushSubscribedOnDevice = false;
+                this.reportClientPushError('push_subscribe', err);
+                const rawMsg = err?.message || String(err || '');
+                if (/push service error|AbortError/i.test(`${err?.name} ${rawMsg}`)) {
+                    this.lastPushError = 'Push service blocked by browser (if using Brave, enable "Use Google Services for Push Messaging" in Settings, or open in Chrome).';
+                } else {
+                    this.lastPushError = `Could not register push on this device (${rawMsg}). Try refreshing the page once.`;
+                }
+                this.updateBellUI();
+                this.updatePushPromptBanner();
+                this.refreshNotifModalUI();
+                if (!silentIfUnsupported) {
+                    this.toast(this.lastPushError, 'error', '', 6500);
+                }
+                return false;
+            }
         }
 
         async mutePushOnThisDevice() {
             localStorage.setItem('calindar_notif_muted', '1');
             try {
                 let endpoint = this.pushEndpoint;
-                if ('serviceWorker' in navigator && 'PushManager' in window) {
+                if ('serviceWorker' in navigator) {
                     const reg = await navigator.serviceWorker.getRegistration('/');
                     const sub = await reg?.pushManager?.getSubscription();
                     if (sub) {
@@ -520,10 +666,11 @@
                     }
                 }
                 if (endpoint && this.user) {
-                    await this.api('/api/push/unsubscribe', {
+                    const res = await this.api('/api/push/unsubscribe', {
                         method: 'POST',
                         body: { endpoint },
-                    }).catch(() => {});
+                    }).catch(() => null);
+                    this.applyServerPushDevices(res);
                 }
             } catch {
                 // ignore
@@ -536,9 +683,42 @@
             this.toast('Reminder notifications muted on this device', 'info');
         }
 
-        openNotifModal() {
+        async openNotifModal() {
             this.refreshNotifModalUI();
             this.openModal('notifModal');
+            if (this.user && navigator.onLine) {
+                try {
+                    const st = await this.api('/api/push/status');
+                    this.applyServerPushDevices(st);
+                    this.refreshNotifModalUI();
+                } catch {
+                    // ignore
+                }
+            }
+        }
+
+        renderNotifDevicesList() {
+            const listEl = document.getElementById('notifDevicesList');
+            if (!listEl) return;
+
+            if (!this.pushDevices || this.pushDevices.length === 0) {
+                listEl.innerHTML = '<span class="field-hint">No devices linked yet — tap Enable Alerts below on your phone and computer.</span>';
+                return;
+            }
+
+            const myTail = this.pushEndpoint ? this.pushEndpoint.slice(-14) : '';
+            listEl.innerHTML = this.pushDevices.map((d) => {
+                const isThis = Boolean(myTail && d.endpoint_tail && d.endpoint_tail === myTail);
+                const icon = d.is_mobile
+                    ? '<i class="fa-solid fa-mobile-screen-button"></i>'
+                    : '<i class="fa-solid fa-laptop"></i>';
+                return `
+                    <span class="notif-device-chip ${isThis ? 'this-device' : ''}">
+                        ${icon}
+                        <span>${escapeHtml(d.label)}${isThis ? ' (This device)' : ''}</span>
+                    </span>
+                `;
+            }).join('');
         }
 
         refreshNotifModalUI() {
@@ -549,47 +729,63 @@
             const testBtn = document.getElementById('sendTestPushBtn');
             if (!badge || !desc || !toggleBtn) return;
 
-            const iosNeedsInstall = this.isIosSafari() && !('PushManager' in window);
+            const iosNeedsInstall = this.isIosDevice() && !this.isStandaloneMode();
             if (iosHint) iosHint.hidden = !iosNeedsInstall;
+
+            this.renderNotifDevicesList();
 
             const muted = localStorage.getItem('calindar_notif_muted') === '1';
             const blocked = ('Notification' in window) && Notification.permission === 'denied';
-            const active = this.isDevicePushActive();
+            const isMobile = this.isMobileDeviceClient();
 
             badge.className = 'notif-status-pill';
             if (blocked) {
                 badge.classList.add('blocked');
-                badge.textContent = 'Blocked in Browser Settings';
-                desc.textContent = 'Notifications are currently blocked by your browser or phone OS settings. Allow notifications for Calindar in Settings, then tap Enable below.';
+                badge.textContent = 'Blocked in Device Settings';
+                desc.textContent = 'Notifications are blocked in your browser or phone Settings. Allow Notifications for Calindar in Settings, then tap Retry below.';
                 toggleBtn.innerHTML = '<i class="fa-solid fa-bell"></i><span>Retry Enabling Alerts</span>';
                 if (testBtn) testBtn.disabled = true;
-            } else if (active && !muted) {
+            } else if (this.lastPushError) {
+                badge.classList.add('blocked');
+                badge.textContent = 'Setup Action Needed';
+                desc.textContent = this.lastPushError;
+                toggleBtn.innerHTML = '<i class="fa-solid fa-bell"></i><span>Try Enabling Alerts Again</span>';
+                if (testBtn) testBtn.disabled = false;
+            } else if (this.pushSubscribedOnDevice && !muted) {
                 badge.classList.add('active');
-                badge.textContent = this.pushSubscribedOnDevice
-                    ? '✓ Lock-Screen Push Active'
-                    : '✓ Browser Alerts Active';
-                desc.textContent = this.pushSubscribedOnDevice
-                    ? 'This device is registered for encrypted background Web Push. You will receive notifications at your selected Reminder Alert time even when the screen is locked.'
-                    : 'Notifications are enabled for this browser.';
+                badge.textContent = isMobile
+                    ? '✓ Phone Lock-Screen Push Active'
+                    : '✓ Computer Push Active';
+                if (!isMobile && !this.hasMobileDeviceSubscribed) {
+                    desc.textContent = 'Alerts are active on this computer. To receive notifications on your phone too, open calindar-by-lin.vercel.app on your phone and tap Enable Alerts once.';
+                } else {
+                    desc.textContent = 'Encrypted background Web Push is active. You will receive notifications at the exact selected Reminder Alert time even when locked.';
+                }
                 toggleBtn.innerHTML = '<i class="fa-regular fa-bell-slash"></i><span>Mute Alerts on This Device</span>';
-                if (testBtn) testBtn.disabled = false;
+                if (testBtn) {
+                    testBtn.disabled = false;
+                    testBtn.innerHTML = `<i class="fa-regular fa-paper-plane"></i><span>Send Test Alert (${Math.max(1, this.pushDevices.length)} Connected Device${this.pushDevices.length === 1 ? '' : 's'})</span>`;
+                }
             } else {
-                badge.textContent = muted ? 'Muted on This Device' : 'Not Enabled Yet';
+                badge.textContent = muted ? 'Muted on This Device' : 'Not Enabled on This Device Yet';
                 desc.textContent = iosNeedsInstall
-                    ? 'Install Calindar to your iPhone/iPad Home Screen first, then tap Enable Alerts to receive lock-screen reminders.'
-                    : 'Enable push alerts on this phone or computer to receive notifications at the exact Reminder Alert time.';
+                    ? 'Add Calindar to your iPhone/iPad Home Screen first, then open it from your Home Screen and tap Enable Alerts.'
+                    : 'Tap Enable Alerts below on this device to link lock-screen push reminders.';
                 toggleBtn.innerHTML = '<i class="fa-solid fa-bell"></i><span>Enable Alerts on This Device</span>';
-                if (testBtn) testBtn.disabled = false;
+                if (testBtn) {
+                    testBtn.disabled = false;
+                    testBtn.innerHTML = '<i class="fa-regular fa-paper-plane"></i><span>Enable &amp; Send Test Alert</span>';
+                }
             }
         }
 
         async handleNotifModalToggle() {
-            if (this.isDevicePushActive()) {
+            if (this.pushSubscribedOnDevice) {
                 await this.mutePushOnThisDevice();
             } else {
                 const ok = await this.enablePushOnThisDevice();
                 if (ok) {
-                    this.toast('Reminder alerts enabled on this device!', 'success');
+                    this.toast('Lock-screen Reminder Alerts enabled on this device!', 'success');
                 }
             }
         }
@@ -602,14 +798,17 @@
                     const ok = await this.enablePushOnThisDevice();
                     if (!ok) return;
                 }
-                const res = await this.api('/api/push/test', { method: 'POST' });
-                this.toast(res.message || 'Test notification sent!', 'success');
+                const res = await this.api('/api/push/test', {
+                    method: 'POST',
+                    body: {
+                        endpoint: this.pushEndpoint,
+                        target: 'all',
+                    },
+                });
+                this.applyServerPushDevices(res);
+                this.toast(res.message || 'Test alert sent!', 'success', '', 6500);
             } catch (err) {
-                // Fallback to direct ServiceWorker notification if push endpoint wasn't available
-                await this.fireAlert('🔔 Calindar Test Alert', 'Your device reminder alerts are working!', 'calindar-local-test');
-                if (err?.status && err.status !== 400) {
-                    this.toast(err.message, 'error');
-                }
+                this.toast(err.message || 'Failed to send test push alert', 'error', '', 6500);
             } finally {
                 if (btn) btn.disabled = false;
                 this.refreshNotifModalUI();
@@ -627,10 +826,13 @@
             );
         }
 
-        isIosSafari() {
+        isIosDevice() {
             const ua = window.navigator.userAgent || '';
-            const isIOS = /iPad|iPhone|iPod/.test(ua) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
-            return isIOS && !this.isStandaloneMode();
+            return /iPad|iPhone|iPod/.test(ua) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+        }
+
+        isIosSafari() {
+            return this.isIosDevice() && !this.isStandaloneMode();
         }
 
         initPwaInstallAndConnectivity() {
@@ -994,6 +1196,12 @@
                 }
                 if (typeof bundle.subscribed_devices === 'number') {
                     this.subscribedDevicesCount = bundle.subscribed_devices;
+                }
+                if (Array.isArray(bundle.push_devices)) {
+                    this.pushDevices = bundle.push_devices;
+                }
+                if (typeof bundle.has_mobile_device === 'boolean') {
+                    this.hasMobileDeviceSubscribed = bundle.has_mobile_device;
                 }
 
                 for (const cal of this.calendars) {
@@ -3081,7 +3289,21 @@
 
         if ('serviceWorker' in navigator) {
             navigator.serviceWorker.register('/sw.js', { scope: '/' })
-                .then((reg) => reg.update().catch(() => {}))
+                .then((reg) => {
+                    if (reg.waiting) {
+                        reg.waiting.postMessage({ type: 'SKIP_WAITING' });
+                    }
+                    reg.addEventListener('updatefound', () => {
+                        const nw = reg.installing;
+                        if (!nw) return;
+                        nw.addEventListener('statechange', () => {
+                            if (nw.state === 'installed' && navigator.serviceWorker.controller) {
+                                nw.postMessage({ type: 'SKIP_WAITING' });
+                            }
+                        });
+                    });
+                    return reg.update().catch(() => {});
+                })
                 .catch(() => {});
         }
     }

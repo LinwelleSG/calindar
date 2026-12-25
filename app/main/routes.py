@@ -9,7 +9,20 @@ from app.models import db, normalize_share_code
 @main_bp.route('/')
 def index():
     realtime_mode = current_app.config.get('REALTIME_MODE', 'socketio')
-    return render_template('index.html', realtime_mode=realtime_mode)
+    vapid_public_key = current_app.config.get('VAPID_PUBLIC_KEY', '')
+    return render_template(
+        'index.html',
+        realtime_mode=realtime_mode,
+        vapid_public_key=vapid_public_key,
+    )
+
+
+@main_bp.route('/static/v/<version>/<path:filename>')
+def versioned_static(version: str, filename: str):
+    """Serve content-hashed static assets that bypass any stale mobile SW or CDN cache."""
+    response = send_from_directory(current_app.static_folder, filename)
+    response.headers['Cache-Control'] = 'public, max-age=31536000, immutable'
+    return response
 
 
 @main_bp.route('/join/<share_code>')

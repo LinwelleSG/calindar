@@ -109,9 +109,13 @@ def apply_security_headers(response):
             'Strict-Transport-Security',
             'max-age=31536000; includeSubDomains',
         )
-    # Cache immutable static icons/assets cleanly in production while keeping API uncached
+    # Cache content-addressed assets & icons while forcing revalidation on unversioned JS/CSS/HTML
     if request.path.startswith('/api/'):
         response.headers['Cache-Control'] = 'no-store'
+    elif request.path.startswith('/static/v/'):
+        response.headers.setdefault('Cache-Control', 'public, max-age=31536000, immutable')
+    elif request.path.startswith('/static/js/') or request.path.startswith('/static/css/'):
+        response.headers['Cache-Control'] = 'public, max-age=0, must-revalidate'
     elif request.path.startswith('/static/') and not current_app.debug:
-        response.headers.setdefault('Cache-Control', 'public, max-age=604800')
+        response.headers.setdefault('Cache-Control', 'public, max-age=86400')
     return response

@@ -36,6 +36,23 @@ class CalindarTestCase(unittest.TestCase):
         self.assertIn('viewport-fit=cover', html)
         self.assertIn('apple-touch-icon.png', html)
         self.assertIn('mobileBottomNav', html)
+        self.assertIn('data-vapid-key="', html)
+        self.assertIn('/static/v/', html)
+
+        import re
+        hashed_js = re.search(r'(/static/v/[0-9a-f]{12}/js/app\.js)', html)
+        hashed_css = re.search(r'(/static/v/[0-9a-f]{12}/css/style\.css)', html)
+        self.assertIsNotNone(hashed_js, 'Expected SHA-256 versioned app.js URL in index.html')
+        self.assertIsNotNone(hashed_css, 'Expected SHA-256 versioned style.css URL in index.html')
+
+        with self.maya.get(hashed_js.group(1)) as vjs_res:
+            self.assertEqual(vjs_res.status_code, 200)
+            self.assertIn('javascript', vjs_res.headers['Content-Type'])
+            self.assertIn('immutable', vjs_res.headers['Cache-Control'])
+
+        with self.maya.get(hashed_css.group(1)) as vcss_res:
+            self.assertEqual(vcss_res.status_code, 200)
+            self.assertIn('text/css', vcss_res.headers['Content-Type'])
 
         with self.maya.get('/sw.js') as sw_res:
             self.assertEqual(sw_res.status_code, 200)

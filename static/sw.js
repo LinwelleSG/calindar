@@ -1,11 +1,9 @@
-const SHELL_CACHE = 'calindar-shell-v7';
-const RUNTIME_CACHE = 'calindar-runtime-v7';
+const SHELL_CACHE = 'calindar-shell-v8';
+const RUNTIME_CACHE = 'calindar-runtime-v8';
 
 const PRECACHE_URLS = [
     '/',
     '/manifest.json',
-    '/static/css/style.css',
-    '/static/js/app.js',
     '/static/icons/icon-192x192.png',
     '/static/icons/icon-512x512.png',
     '/static/icons/icon-maskable-192x192.png',
@@ -45,13 +43,13 @@ self.addEventListener('fetch', (event) => {
 
     const url = new URL(req.url);
 
-    // Never intercept dynamic API or Socket.IO endpoints
     if (url.origin === self.location.origin) {
+        // Never intercept dynamic API or Socket.IO endpoints
         if (url.pathname.startsWith('/api/') || url.pathname.startsWith('/socket.io/')) {
             return;
         }
 
-        // Network-first for HTML navigations; update shell cache and fall back offline
+        // Network-first for HTML navigations
         if (req.mode === 'navigate' || url.pathname === '/') {
             event.respondWith(
                 fetch(req)
@@ -70,22 +68,45 @@ self.addEventListener('fetch', (event) => {
             return;
         }
 
-        // Stale-while-revalidate for local static assets & manifest
-        if (url.pathname.startsWith('/static/') || url.pathname === '/manifest.json' || url.pathname === '/favicon.ico') {
+        // Network-first for JS, CSS, and manifest so mobile devices never run stale scripts
+        if (
+            url.pathname.endsWith('.js') ||
+            url.pathname.endsWith('.css') ||
+            url.pathname === '/manifest.json'
+        ) {
+            event.respondWith(networkFirstAsset(SHELL_CACHE, req));
+            return;
+        }
+
+        // Stale-while-revalidate for icons and images
+        if (url.pathname.startsWith('/static/') || url.pathname === '/favicon.ico') {
             event.respondWith(staleWhileRevalidate(SHELL_CACHE, req));
             return;
         }
     }
 
-    // Cache fonts, icons, and Socket.IO client from trusted CDNs for offline mobile use
     if (ALLOWED_CDN_HOSTS.has(url.hostname)) {
         event.respondWith(staleWhileRevalidate(RUNTIME_CACHE, req));
     }
 });
 
+async function networkFirstAsset(cacheName, request) {
+    const cache = await caches.open(cacheName);
+    try {
+        const networkRes = await fetch(request);
+        if (networkRes && networkRes.status === 200) {
+            cache.put(request, networkRes.clone());
+        }
+        return networkRes;
+    } catch {
+        const cached = await cache.match(request, { ignoreSearch: false });
+        return cached || new Response('Offline', { status: 503 });
+    }
+}
+
 async function staleWhileRevalidate(cacheName, request) {
     const cache = await caches.open(cacheName);
-    const cached = await cache.match(request, { ignoreSearch: false }) || await cache.match(request, { ignoreSearch: true });
+    const cached = await cache.match(request, { ignoreSearch: false });
     const fetchPromise = fetch(request)
         .then((networkRes) => {
             if (networkRes && (networkRes.status === 200 || networkRes.type === 'opaque')) {
@@ -95,6 +116,17 @@ async function staleWhileRevalidate(cacheName, request) {
         })
         .catch(() => cached);
     return cached || fetchPromise;
+}
+
+function showResilientNotification(title, options) {
+    return self.registration.showNotification(title, options).catch(() =>
+        self.registration.showNotification(title, {
+            body: options.body || '',
+            icon: '/static/icons/icon-192x192.png',
+            tag: options.tag || 'calindar-reminder',
+            data: options.data || { url: '/' },
+        })
+    );
 }
 
 // Background & Lock-Screen Encrypted Web Push Delivery
@@ -112,14 +144,15 @@ self.addEventListener('push', (event) => {
     }
 
     const title = payload.title || '🔔 Calindar Reminder';
+    const safeTag = payload.tag || 'calindar-reminder';
     const options = {
         body: payload.body || 'You have an upcoming shared reminder.',
         icon: '/static/icons/icon-192x192.png',
         badge: '/static/icons/icon-192x192.png',
-        tag: payload.tag || 'calindar-reminder',
+        tag: safeTag,
         renotify: true,
         requireInteraction: true,
-        vibrate: [220, 100, 220, 100, 260],
+        vibrate: [240, 100, 240, 100, 280],
         data: {
             url: payload.url || '/',
             dispatch_key: payload.dispatch_key || '',
@@ -130,7 +163,7 @@ self.addEventListener('push', (event) => {
 
     event.waitUntil(
         Promise.all([
-            self.registration.showNotification(title, options),
+            showResilientNotification(title, options),
             self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then((clients) => {
                 for (const client of clients) {
                     client.postMessage({
@@ -143,13 +176,49 @@ self.addEventListener('push', (event) => {
     );
 });
 
+// Auto-heal rotated FCM / APNs push tokens in the background
+self.addEventListener('pushsubscriptionchange', (event) => {
+    event.waitUntil(
+        (async () => {
+            try {
+                const keyRes = await fetch('/api/push/vapid-public-key', { credentials: 'same-origin' });
+                const keyJson = await keyRes.json();
+                const pubKey = keyJson && keyJson.public_key;
+                if (!pubKey) return;
+
+                const padding = '='.repeat((4 - (pubKey.length % 4)) % 4);
+                const base64 = (pubKey + padding).replace(/-/g, '+').replace(/_/g, '/');
+                const raw = atob(base64);
+                const appServerKey = new Uint8Array(raw.length);
+                for (let i = 0; i < raw.length; ++i) appServerKey[i] = raw.charCodeAt(i);
+
+                const newSub = await self.registration.pushManager.subscribe({
+                    userVisibleOnly: true,
+                    applicationServerKey: appServerKey,
+                });
+                await fetch('/api/push/subscribe', {
+                    method: 'POST',
+                    credentials: 'same-origin',
+                    headers: {
+                        'Content-Type': 'application/json',
+                        'X-Requested-With': 'CalindarPWA',
+                    },
+                    body: JSON.stringify({ subscription: newSub.toJSON() }),
+                });
+            } catch {
+                // ignore background renewal race
+            }
+        })()
+    );
+});
+
 self.addEventListener('message', (event) => {
     const data = event.data || {};
     if (data.type === 'SKIP_WAITING') {
         self.skipWaiting();
     } else if (data.type === 'SHOW_NOTIFICATION' && data.title) {
         event.waitUntil(
-            self.registration.showNotification(data.title, {
+            showResilientNotification(data.title, {
                 body: data.body || '',
                 icon: '/static/icons/icon-192x192.png',
                 badge: '/static/icons/icon-192x192.png',

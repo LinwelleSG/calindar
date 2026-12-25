@@ -1,28 +1,25 @@
 """
 Exact-time Web Push reminder scheduling & delivery for mobile, tablet, and desktop PWAs.
 
-Delivery architecture:
-1. On Vercel Production (`IS_VERCEL=True`):
-   - Creating or updating an event/reminder publishes a delayed message (`delay=delay_seconds`,
-     accurate to the exact second up to 7 days ahead) to the `calindar-reminders` Vercel Queue
-     with `deployment=ALL_DEPLOYMENTS`.
-   - A 6-hour Vercel Schedule also publishes a sweep trigger to `calindar-reminders` to enqueue
-     any long-horizon or recurring events entering the next 48-hour window.
-   - When the exact reminder second arrives, Vercel Queues invokes `api/queue_reminders.py`,
-     which pulls the latest DB snapshot, verifies the event was not rescheduled/deleted,
-     checks `ReminderDispatchLog` idempotency, and sends `Urgency: high` encrypted VAPID
-     Web Push notifications to every subscribed phone/tablet/browser of all calendar members.
-2. On Localhost / Docker / VPS (`IS_VERCEL=False`):
-   - A lightweight background daemon thread checks due reminders every 3 seconds and dispatches
-     the exact same VAPID Web Push notifications.
+Multi-layer delivery architecture:
+1. Durable Vercel Queue (`calindar-reminders` -> `api/queue_reminders.py`) with exact-second
+   `delay` up to 7 days ahead and explicit region resolution (`VERCEL_REGION` or `iad1`).
+2. Warm Vercel Fluid Compute exact-second `threading.Timer` (`delay <= 265s`) so near-term
+   1-minute / 5-minute reminders fire on the exact second even while the container stays warm.
+3. Throttled request-time due-reminder sweep (`maybe_sweep_on_request`) + 6-hour Vercel
+   Schedule sweep (`reminder-sweep`) + 3-second localhost daemon worker.
+4. Strict `ReminderDispatchLog` idempotency so every reminder fires once and never duplicates.
 """
 
 import calendar as pycalendar
 from datetime import datetime, timedelta
 import json
 import logging
+import os
+import re
 import threading
 import time
+from urllib.parse import urlparse
 from flask import Flask, current_app
 from pywebpush import WebPushException, webpush
 from config import IS_VERCEL
@@ -41,8 +38,22 @@ logger = logging.getLogger(__name__)
 
 REMINDER_QUEUE_TOPIC = 'calindar-reminders'
 MAX_QUEUE_DELAY_SECONDS = 7 * 86400 - 60  # ~7 days max Vercel Queue delay
+DEFAULT_QUEUE_REGION = 'iad1'
+_VALID_REGION_RE = re.compile(r'^[a-z]{2,5}[0-9]{1,2}$')
+
 _local_worker_started = False
 _local_worker_lock = threading.Lock()
+_last_request_sweep_mono = 0.0
+_request_sweep_lock = threading.Lock()
+_active_fluid_timers: dict[str, threading.Timer] = {}
+_fluid_timers_lock = threading.Lock()
+
+
+def _resolve_queue_region() -> str:
+    env_reg = (os.environ.get('VERCEL_REGION') or '').strip()
+    if env_reg and _VALID_REGION_RE.fullmatch(env_reg):
+        return env_reg
+    return DEFAULT_QUEUE_REGION
 
 
 def add_months_clamped(base_dt: datetime, months_to_add: int) -> datetime:
@@ -96,7 +107,6 @@ def next_event_occurrence(
     if rec == 'none':
         occ_local = event.start_time
         occ_utc = local_to_utc_naive(occ_local, tz_off)
-        # Allow firing if the event hasn't started more than 2 minutes ago
         if occ_utc < ref_utc - timedelta(minutes=2):
             return None
         trig_utc = occ_utc - timedelta(minutes=event.reminder_minutes)
@@ -197,27 +207,40 @@ def send_web_push_to_subscriptions(subscriptions: list[PushSubscription], payloa
     encoded_data = json.dumps(payload)
 
     for sub in subscriptions:
+        host = urlparse(sub.endpoint).netloc if sub.endpoint else 'unknown'
         try:
             if sender is not None:
                 sender(sub.to_subscription_info(), encoded_data, priv_key, claim_email)
             else:
-                webpush(
+                resp = webpush(
                     subscription_info=sub.to_subscription_info(),
                     data=encoded_data,
                     vapid_private_key=priv_key,
                     vapid_claims={'sub': claim_email},
                     ttl=3600,
-                    headers={'Urgency': 'high'},
+                    timeout=15,
+                    headers={
+                        'Urgency': 'high',
+                        'Content-Type': 'application/octet-stream',
+                    },
+                )
+                print(
+                    f'[calindar-push] webpush_sent host={host} status={getattr(resp, "status_code", 201)} '
+                    f'tag={payload.get("tag")}',
+                    flush=True,
                 )
             delivered += 1
         except WebPushException as exc:
             status = getattr(exc.response, 'status_code', None)
+            body_preview = (getattr(exc.response, 'text', '') or '')[:160]
+            print(
+                f'[calindar-push] webpush_failed host={host} status={status} detail={body_preview}',
+                flush=True,
+            )
             if status in (404, 410):
                 dead_sub_ids.append(sub.id)
-            else:
-                logger.warning('WebPush delivery error (status=%s): %s', status, exc)
         except Exception as exc:
-            logger.warning('Unexpected WebPush error: %s', exc)
+            print(f'[calindar-push] webpush_unexpected_error host={host}: {exc}', flush=True)
 
     if dead_sub_ids:
         PushSubscription.query.filter(PushSubscription.id.in_(dead_sub_ids)).delete(synchronize_session=False)
@@ -261,15 +284,18 @@ def dispatch_event_reminder_if_due(
     if expected_reminder_minutes is not None and event.reminder_minutes != expected_reminder_minutes:
         return 0
 
-    # Verify occ_start_local is still valid for this event (not rescheduled away)
     if (event.recurrence or 'none') == 'none' and event.start_time != occ_start_local:
+        return 0
+
+    subs = get_calendar_member_subscriptions(event.calendar_id)
+    if not subs:
+        # Don't burn the dispatch key if no device has subscribed yet, so subscribing right after still alerts
         return 0
 
     dispatch_key = make_event_dispatch_key(event.id, occ_start_local, event.reminder_minutes)
     if not _record_dispatched(dispatch_key):
         return 0
 
-    subs = get_calendar_member_subscriptions(event.calendar_id)
     payload = build_event_push_payload(event, occ_start_local)
     return send_web_push_to_subscriptions(subs, payload, app=app)
 
@@ -280,23 +306,27 @@ def dispatch_note_reminder_if_due(note: SharedNote, expected_due_local: datetime
     if expected_due_local is not None and note.due_at != expected_due_local:
         return 0
 
+    subs = get_calendar_member_subscriptions(note.calendar_id)
+    if not subs:
+        return 0
+
     dispatch_key = make_note_dispatch_key(note.id, note.due_at)
     if not _record_dispatched(dispatch_key):
         return 0
 
-    subs = get_calendar_member_subscriptions(note.calendar_id)
     payload = build_note_push_payload(note)
     return send_web_push_to_subscriptions(subs, payload, app=app)
 
 
 def _enqueue_vercel_reminder(payload: dict, delay_seconds: int, idempotency_key: str) -> bool:
     try:
-        from vercel.queue import DuplicateIdempotencyKeyError
-        from vercel.queue.sync import ALL_DEPLOYMENTS, send as queue_send
+        from vercel.queue.sync import ALL_DEPLOYMENTS, QueueClient
 
+        region = _resolve_queue_region()
         clamped_delay = max(0, min(MAX_QUEUE_DELAY_SECONDS, int(delay_seconds)))
         retention = max(3600, min(7 * 86400, clamped_delay + 7200))
-        queue_send(
+        client = QueueClient(region=region, deployment=ALL_DEPLOYMENTS)
+        msg_id = client.send(
             REMINDER_QUEUE_TOPIC,
             payload,
             idempotency_key=idempotency_key,
@@ -304,12 +334,40 @@ def _enqueue_vercel_reminder(payload: dict, delay_seconds: int, idempotency_key:
             retention=retention,
             deployment=ALL_DEPLOYMENTS,
         )
+        print(
+            f'[calindar-push] queue_send_ok region={region} delay={clamped_delay}s '
+            f'key={idempotency_key} msg_id={msg_id}',
+            flush=True,
+        )
         return True
     except Exception as exc:
         if exc.__class__.__name__ == 'DuplicateIdempotencyKeyError':
             return True
-        logger.warning('Failed to enqueue reminder on Vercel Queue: %s', exc)
+        print(f'[calindar-push] queue_send_error key={idempotency_key}: {exc}', flush=True)
         return False
+
+
+def _arm_fluid_inprocess_timer(payload: dict, delay_seconds: int, dispatch_key: str, app: Flask) -> None:
+    """Arm an exact-second in-process timer for near-term reminders (<= 265s) on warm Fluid Compute instances."""
+    if not IS_VERCEL or app.testing or delay_seconds > 265:
+        return
+
+    def _fire():
+        with _fluid_timers_lock:
+            _active_fluid_timers.pop(dispatch_key, None)
+        try:
+            process_queue_message(payload, app)
+        except Exception as exc:
+            print(f'[calindar-push] fluid_timer_error key={dispatch_key}: {exc}', flush=True)
+
+    with _fluid_timers_lock:
+        old = _active_fluid_timers.pop(dispatch_key, None)
+        if old:
+            old.cancel()
+        timer = threading.Timer(max(0.5, float(delay_seconds)), _fire)
+        timer.daemon = True
+        _active_fluid_timers[dispatch_key] = timer
+        timer.start()
 
 
 def schedule_event_reminder(event: Event, app: Flask | None = None) -> None:
@@ -332,14 +390,16 @@ def schedule_event_reminder(event: Event, app: Flask | None = None) -> None:
 
     if IS_VERCEL and not target_app.testing and delay_seconds <= MAX_QUEUE_DELAY_SECONDS:
         rev_stamp = int(event.updated_at.timestamp()) if event.updated_at else 0
+        msg_payload = {
+            'kind': 'event',
+            'event_id': event.id,
+            'occ_start': occ_local.strftime('%Y-%m-%dT%H:%M:%S'),
+            'reminder_minutes': event.reminder_minutes,
+            'dispatch_key': dispatch_key,
+        }
+        _arm_fluid_inprocess_timer(msg_payload, delay_seconds, dispatch_key, target_app)
         _enqueue_vercel_reminder(
-            payload={
-                'kind': 'event',
-                'event_id': event.id,
-                'occ_start': occ_local.strftime('%Y-%m-%dT%H:%M:%S'),
-                'reminder_minutes': event.reminder_minutes,
-                'dispatch_key': dispatch_key,
-            },
+            payload=msg_payload,
             delay_seconds=delay_seconds,
             idempotency_key=f'{dispatch_key}-r{rev_stamp}',
         )
@@ -366,13 +426,15 @@ def schedule_note_reminder(note: SharedNote, app: Flask | None = None) -> None:
         return
 
     if IS_VERCEL and not target_app.testing and delay_seconds <= MAX_QUEUE_DELAY_SECONDS:
+        msg_payload = {
+            'kind': 'note',
+            'note_id': note.id,
+            'due_at': note.due_at.strftime('%Y-%m-%dT%H:%M:%S'),
+            'dispatch_key': dispatch_key,
+        }
+        _arm_fluid_inprocess_timer(msg_payload, delay_seconds, dispatch_key, target_app)
         _enqueue_vercel_reminder(
-            payload={
-                'kind': 'note',
-                'note_id': note.id,
-                'due_at': note.due_at.strftime('%Y-%m-%dT%H:%M:%S'),
-                'dispatch_key': dispatch_key,
-            },
+            payload=msg_payload,
             delay_seconds=delay_seconds,
             idempotency_key=dispatch_key,
         )
@@ -436,6 +498,28 @@ def sweep_due_and_upcoming_reminders(app: Flask, enqueue_upcoming_on_vercel: boo
     return dispatched_total
 
 
+def maybe_sweep_on_request(app: Flask) -> int:
+    """Throttled (<1x per 8s per container) due-reminder check on workspace requests."""
+    global _last_request_sweep_mono
+    if app.testing:
+        return 0
+    now_m = time.monotonic()
+    with _request_sweep_lock:
+        if now_m - _last_request_sweep_mono < 8.0:
+            return 0
+        _last_request_sweep_mono = now_m
+    try:
+        sent = sweep_due_and_upcoming_reminders(app, enqueue_upcoming_on_vercel=False)
+        if sent > 0:
+            from app.blob_sync import is_blob_sync_active, push_latest_snapshot
+            if is_blob_sync_active(app):
+                push_latest_snapshot(app, db)
+        return sent
+    except Exception as exc:
+        logger.debug('Request reminder sweep error: %s', exc)
+        return 0
+
+
 def process_queue_message(payload: dict, app: Flask) -> int:
     """Process a single delayed reminder message or periodic schedule sweep from Vercel Queues."""
     from app.blob_sync import is_blob_sync_active, pull_latest_snapshot, push_latest_snapshot
@@ -447,6 +531,7 @@ def process_queue_message(payload: dict, app: Flask) -> int:
 
         sent = 0
         kind = payload.get('kind') if isinstance(payload, dict) else None
+        print(f'[calindar-push] processing_message kind={kind} payload={payload}', flush=True)
 
         if kind == 'event':
             ev = db.session.get(Event, int(payload['event_id']))
@@ -458,7 +543,6 @@ def process_queue_message(payload: dict, app: Flask) -> int:
                     expected_reminder_minutes=int(payload['reminder_minutes']),
                     app=app,
                 )
-                # If recurring, schedule the next occurrence if within 7 days!
                 if (ev.recurrence or 'none') != 'none':
                     nxt = next_event_occurrence(ev, now_utc=utcnow_naive() + timedelta(minutes=3))
                     if nxt:
@@ -483,10 +567,9 @@ def process_queue_message(payload: dict, app: Flask) -> int:
                 due_local = datetime.fromisoformat(payload['due_at'])
                 sent = dispatch_note_reminder_if_due(note, expected_due_local=due_local, app=app)
         else:
-            # Periodic Vercel Schedule sweep message
             sent = sweep_due_and_upcoming_reminders(app, enqueue_upcoming_on_vercel=IS_VERCEL)
 
-        if blob_active:
+        if blob_active and sent > 0:
             push_latest_snapshot(app, db)
 
         return sent
