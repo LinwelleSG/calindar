@@ -1,250 +1,318 @@
-from flask import request, jsonify, session
-from ..models import db, User
+from datetime import datetime, timedelta
+import random
+import re
+from flask import current_app, g, jsonify, request, session
+from sqlalchemy import func
+from app.models import AVATAR_PALETTE, Calendar, Event, SharedNote, User, UserCalendar, db, utcnow_naive
+from app.security import rate_limit
 from . import api_bp
-import secrets
-import string
+from .auth_utils import get_session_user, login_required
 
-@api_bp.route('/user/check-username', methods=['GET'])
+USERNAME_RE = re.compile(r'^[a-zA-Z0-9_.-]{3,24}$')
+
+
+def _validate_username(username: str) -> str | None:
+    if not username:
+        return 'Username is required'
+    if len(username) < 3:
+        return 'Username must be at least 3 characters'
+    if len(username) > 24:
+        return 'Username must be 24 characters or fewer'
+    if not USERNAME_RE.match(username):
+        return 'Username may only contain letters, numbers, dots, underscores, and hyphens'
+    return None
+
+
+@api_bp.route('/auth/me', methods=['GET'])
+def auth_me():
+    user = get_session_user()
+    if not user:
+        return jsonify({'authenticated': False, 'user': None}), 200
+    return jsonify({'authenticated': True, 'user': user.to_dict()}), 200
+
+
+@api_bp.route('/auth/check-username', methods=['GET'])
 def check_username():
-    """Check if username is available"""
-    print(f"DEBUG: check_username called with args: {request.args}")
-    try:
-        username = request.args.get('username', '').strip()
-        print(f"DEBUG: Processing username: '{username}'")
-        
-        if not username:
-            print("DEBUG: Username is empty")
-            return jsonify({'error': 'Username is required'}), 400
-            
-        if len(username) < 3:
-            return jsonify({'error': 'Username must be at least 3 characters long'}), 400
-            
-        if len(username) > 20:
-            return jsonify({'error': 'Username must be less than 20 characters long'}), 400
-        
-        # Check if username already exists (case insensitive)
-        try:
-            existing_user = User.query.filter(User.username.ilike(username)).first()
-            
-            if existing_user:
-                response_data = {
-                    'available': False,
-                    'message': 'Username is already taken'
-                }
-                print(f"DEBUG: Returning response: {response_data}")
-                return jsonify(response_data)
-            else:
-                response_data = {
-                    'available': True,
-                    'message': 'Username is available'
-                }
-                print(f"DEBUG: Returning response: {response_data}")
-                return jsonify(response_data)
-        except Exception as db_error:
-            print(f"DEBUG: Database query failed: {db_error}")
-            # Try to create tables if they don't exist and try again
-            try:
-                db.create_all()
-                existing_user = User.query.filter(User.username.ilike(username)).first()
-                response_data = {
-                    'available': not bool(existing_user),
-                    'message': 'Username is available' if not existing_user else 'Username is already taken'
-                }
-                return jsonify(response_data)
-            except Exception as create_error:
-                print(f"DEBUG: Database creation failed: {create_error}")
-                return jsonify({'error': 'Database error'}), 500
-            
-    except Exception as e:
-        print(f"DEBUG: Unexpected error: {e}")
-        return jsonify({'error': 'Service temporarily unavailable', 'details': str(e)}), 500
+    username = (request.args.get('username') or '').strip()
+    err = _validate_username(username)
+    if err:
+        return jsonify({'available': False, 'valid': False, 'message': err}), 200
 
-@api_bp.route('/user/register', methods=['POST'])
-def register_user():
-    """Register a new user with username"""
-    try:
-        data = request.get_json()
-        username = data.get('username', '').strip()
-        
-        if not username:
-            return jsonify({'error': 'Username is required'}), 400
-            
-        if len(username) < 3:
-            return jsonify({'error': 'Username must be at least 3 characters long'}), 400
-            
-        if len(username) > 20:
-            return jsonify({'error': 'Username must be less than 20 characters long'}), 400
-        
-        try:
-            # Check if username already exists (case insensitive)
-            existing_user = User.query.filter(User.username.ilike(username)).first()
-            
-            if existing_user:
-                return jsonify({'error': 'Username is already taken'}), 400
-                
-            # Generate a unique session ID
-            session_id = ''.join(secrets.choice(string.ascii_letters + string.digits) for _ in range(32))
-            
-            # Create new user
-            new_user = User(username=username, session_id=session_id)
-            db.session.add(new_user)
-            db.session.commit()
-            
-            # Store user info in session
-            session['user_id'] = new_user.id
-            session['username'] = new_user.username
-            session['session_id'] = session_id
-            
-            return jsonify({
-                'success': True,
-                'message': 'User registered successfully',
-                'user': new_user.to_dict()
-            })
-            
-        except Exception as db_error:
-            print(f"Database error during registration: {db_error}")
-            try:
-                db.session.rollback()
-                # Try to create tables if they don't exist
-                db.create_all()
-                # Try registration again
-                existing_user = User.query.filter(User.username.ilike(username)).first()
-                if existing_user:
-                    return jsonify({'error': 'Username is already taken'}), 400
-                    
-                session_id = ''.join(secrets.choice(string.ascii_letters + string.digits) for _ in range(32))
-                new_user = User(username=username, session_id=session_id)
-                db.session.add(new_user)
-                db.session.commit()
-                
-                session['user_id'] = new_user.id
-                session['username'] = new_user.username
-                session['session_id'] = session_id
-                
-                return jsonify({
-                    'success': True,
-                    'message': 'User registered successfully',
-                    'user': new_user.to_dict()
-                })
-            except Exception as retry_error:
-                print(f"Retry registration failed: {retry_error}")
-                try:
-                    db.session.rollback()
-                except:
-                    pass
-                return jsonify({'error': 'Registration failed. Please try again.'}), 500
-        
-    except Exception as e:
-        print(f"Unexpected error during registration: {e}")
-        return jsonify({'error': 'Service temporarily unavailable'}), 500
-
-@api_bp.route('/user/login', methods=['POST'])
-def login_user():
-    """Login existing user by username"""
-    try:
-        data = request.get_json()
-        username = data.get('username', '').strip()
-        
-        if not username:
-            return jsonify({'error': 'Username is required'}), 400
-        
-        try:
-            # Find user by username (case insensitive)
-            user = User.query.filter(User.username.ilike(username)).first()
-            
-            if not user:
-                return jsonify({'error': 'Username not found'}), 404
-                
-            # Update last active time
-            user.last_active = db.func.now()
-            db.session.commit()
-            
-            # Store user info in session
-            session['user_id'] = user.id
-            session['username'] = user.username
-            session['session_id'] = user.session_id
-            
-            return jsonify({
-                'success': True,
-                'message': 'Login successful',
-                'user': user.to_dict()
-            })
-            
-        except Exception as db_error:
-            print(f"Database error during login: {db_error}")
-            try:
-                db.session.rollback()
-                # Try to create tables if needed
-                db.create_all()
-                user = User.query.filter(User.username.ilike(username)).first()
-                if not user:
-                    return jsonify({'error': 'Username not found'}), 404
-                    
-                session['user_id'] = user.id
-                session['username'] = user.username
-                session['session_id'] = user.session_id
-                
-                return jsonify({
-                    'success': True,
-                    'message': 'Login successful',
-                    'user': user.to_dict()
-                })
-            except Exception as retry_error:
-                print(f"Retry login failed: {retry_error}")
-                return jsonify({'error': 'Login failed. Please try again.'}), 500
-        
-    except Exception as e:
-        print(f"Unexpected error during login: {e}")
-        return jsonify({'error': 'Service temporarily unavailable'}), 500
-
-@api_bp.route('/user/current', methods=['GET'])
-def get_current_logged_user():
-    """Get current logged in user"""
-    print(f"DEBUG: get_current_logged_user called, session: {dict(session)}")
-    try:
-        user_id = session.get('user_id')
-        if not user_id:
-            print("DEBUG: No user_id in session")
-            return jsonify({'error': 'Not authenticated'}), 401
-        
-        try:
-            user = User.query.get(user_id)
-            if not user:
-                print("DEBUG: User not found in database")
-                # Clear invalid session
-                session.clear()
-                return jsonify({'error': 'User not found'}), 401
-                
-            print(f"DEBUG: Found user: {user.username}")
-            return jsonify(user.to_dict())
-            
-        except Exception as db_error:
-            print(f"Database error getting current user: {db_error}")
-            try:
-                # Try to create tables if needed
-                db.create_all()
-                user = User.query.get(user_id)
-                if not user:
-                    session.clear()
-                    return jsonify({'error': 'User not found'}), 401
-                return jsonify(user.to_dict())
-            except Exception as retry_error:
-                print(f"Retry get current user failed: {retry_error}")
-                return jsonify({'error': 'Unable to verify user. Please try again.'}), 500
-        
-    except Exception as e:
-        print(f"DEBUG: Error in get_current_logged_user: {e}")
-        return jsonify({'error': 'Service temporarily unavailable'}), 500
-
-@api_bp.route('/user/logout', methods=['POST'])
-def logout_user():
-    """Logout current user"""
-    try:
-        session.clear()
+    existing = User.query.filter(func.lower(User.username) == username.lower()).first()
+    if existing:
         return jsonify({
-            'success': True,
-            'message': 'Logged out successfully'
-        })
-        
-    except Exception as e:
-        return jsonify({'error': str(e)}), 500
+            'available': False,
+            'valid': True,
+            'message': 'Username is taken — switch to Sign In if this is you',
+        }), 200
+
+    return jsonify({
+        'available': True,
+        'valid': True,
+        'message': 'Username is available',
+    }), 200
+
+
+@api_bp.route('/auth/register', methods=['POST'])
+@rate_limit('auth_register', limit=10, window_seconds=60)
+def register():
+    data = request.get_json(silent=True) or {}
+    username = (data.get('username') or '').strip()
+    password = data.get('password') or ''
+    display_name = (data.get('display_name') or '').strip() or username
+    avatar_color = (data.get('avatar_color') or '').strip()
+
+    err = _validate_username(username)
+    if err:
+        return jsonify({'error': err}), 400
+
+    if len(password) < 4:
+        return jsonify({'error': 'Password or passcode must be at least 4 characters'}), 400
+    if len(password) > 128:
+        return jsonify({'error': 'Password is too long'}), 400
+
+    if len(display_name) > 60:
+        display_name = display_name[:60]
+
+    if avatar_color not in AVATAR_PALETTE:
+        avatar_color = random.choice(AVATAR_PALETTE)
+
+    existing = User.query.filter(func.lower(User.username) == username.lower()).first()
+    if existing:
+        return jsonify({'error': 'Username is already taken'}), 409
+
+    user = User(
+        username=username,
+        display_name=display_name,
+        password_hash='',
+        avatar_color=avatar_color,
+    )
+    user.set_password(password)
+    db.session.add(user)
+    db.session.commit()
+
+    session.clear()
+    session.permanent = True
+    session['user_id'] = user.id
+
+    return jsonify({'user': user.to_dict(), 'message': 'Account created'}), 201
+
+
+@api_bp.route('/auth/login', methods=['POST'])
+@rate_limit('auth_login', limit=15, window_seconds=60)
+def login():
+    data = request.get_json(silent=True) or {}
+    username = (data.get('username') or '').strip()
+    password = data.get('password') or ''
+
+    if not username or not password:
+        return jsonify({'error': 'Username and password are required'}), 400
+
+    user = User.query.filter(func.lower(User.username) == username.lower()).first()
+    if not user or not user.check_password(password):
+        return jsonify({'error': 'Invalid username or password'}), 401
+
+    user.last_active = utcnow_naive()
+    db.session.commit()
+
+    session.clear()
+    session.permanent = True
+    session['user_id'] = user.id
+
+    return jsonify({'user': user.to_dict(), 'message': 'Signed in successfully'}), 200
+
+
+@api_bp.route('/auth/logout', methods=['POST'])
+def logout():
+    session.clear()
+    return jsonify({'message': 'Signed out'}), 200
+
+
+@api_bp.route('/auth/profile', methods=['PATCH'])
+@login_required
+def update_profile():
+    user: User = g.current_user
+    data = request.get_json(silent=True) or {}
+
+    if 'display_name' in data:
+        dn = (data.get('display_name') or '').strip()
+        if not dn:
+            return jsonify({'error': 'Display name cannot be empty'}), 400
+        user.display_name = dn[:60]
+
+    if 'avatar_color' in data:
+        color = (data.get('avatar_color') or '').strip()
+        if color in AVATAR_PALETTE:
+            user.avatar_color = color
+
+    if data.get('new_password'):
+        current_pw = data.get('current_password') or ''
+        if not user.check_password(current_pw):
+            return jsonify({'error': 'Current password is incorrect'}), 400
+        new_pw = data.get('new_password') or ''
+        if len(new_pw) < 4:
+            return jsonify({'error': 'New password must be at least 4 characters'}), 400
+        user.set_password(new_pw)
+
+    user.last_active = utcnow_naive()
+    db.session.commit()
+    return jsonify({'user': user.to_dict(), 'message': 'Profile updated'}), 200
+
+
+@api_bp.route('/auth/demo', methods=['POST'])
+@rate_limit('auth_demo', limit=15, window_seconds=60)
+def demo_login():
+    if not current_app.config.get('ENABLE_DEMO_MODE', False):
+        return jsonify({'error': 'Demo mode is disabled in this environment'}), 403
+    data = request.get_json(silent=True) or {}
+    persona = (data.get('persona') or 'maya').strip().lower()
+    if persona not in ('maya', 'alex'):
+        persona = 'maya'
+
+    maya = User.query.filter(func.lower(User.username) == 'maya').first()
+    if not maya:
+        maya = User(username='maya', display_name='Maya', password_hash='', avatar_color='#C86D51')
+        maya.set_password('demo1234')
+        db.session.add(maya)
+
+    alex = User.query.filter(func.lower(User.username) == 'alex').first()
+    if not alex:
+        alex = User(username='alex', display_name='Alex', password_hash='', avatar_color='#4E7A65')
+        alex.set_password('demo1234')
+        db.session.add(alex)
+
+    db.session.flush()
+
+    existing_shared = (
+        db.session.query(Calendar)
+        .join(UserCalendar, Calendar.id == UserCalendar.calendar_id)
+        .filter(UserCalendar.user_id == maya.id)
+        .first()
+    )
+
+    if not existing_shared:
+        now = datetime.now().replace(second=0, microsecond=0)
+        today_base = now.replace(hour=0, minute=0)
+
+        cal_us = Calendar(
+            name='Maya & Alex',
+            description='Date nights, trips & shared milestones',
+            color='#C86D51',
+            emoji='💑',
+        )
+        cal_home = Calendar(
+            name='Home & Errands',
+            description='Bills, groceries & apartment schedule',
+            color='#4E7A65',
+            emoji='🏡',
+        )
+        db.session.add_all([cal_us, cal_home])
+        db.session.flush()
+
+        db.session.add_all([
+            UserCalendar(user_id=maya.id, calendar_id=cal_us.id, is_owner=True),
+            UserCalendar(user_id=alex.id, calendar_id=cal_us.id, is_owner=False),
+            UserCalendar(user_id=alex.id, calendar_id=cal_home.id, is_owner=True),
+            UserCalendar(user_id=maya.id, calendar_id=cal_home.id, is_owner=False),
+        ])
+
+        db.session.add_all([
+            Event(
+                calendar_id=cal_us.id,
+                created_by_id=maya.id,
+                title='Candlelight Dinner at Osteria',
+                description='Reserved window table for 2 under Maya',
+                location='Osteria Downtown',
+                category='together',
+                start_time=today_base.replace(hour=19, minute=30),
+                end_time=today_base.replace(hour=21, minute=30),
+                all_day=False,
+                recurrence='none',
+                reminder_minutes=30,
+            ),
+            Event(
+                calendar_id=cal_us.id,
+                created_by_id=alex.id,
+                title='Our Anniversary',
+                description='Yearly celebration!',
+                location='',
+                category='celebration',
+                start_time=today_base + timedelta(days=2),
+                end_time=(today_base + timedelta(days=2)).replace(hour=23, minute=59, second=59),
+                all_day=True,
+                recurrence='yearly',
+                reminder_minutes=1440,
+            ),
+            Event(
+                calendar_id=cal_us.id,
+                created_by_id=alex.id,
+                title='Weekend Cabin Getaway',
+                description='Check-in after 3 PM, bring board games & hiking boots',
+                location='Pine Ridge Cabin',
+                category='together',
+                start_time=(today_base + timedelta(days=5)).replace(hour=15, minute=0),
+                end_time=(today_base + timedelta(days=7)).replace(hour=12, minute=0),
+                all_day=False,
+                recurrence='none',
+                reminder_minutes=60,
+            ),
+            Event(
+                calendar_id=cal_us.id,
+                created_by_id=maya.id,
+                title='Friday Movie & Takeout Night',
+                description='Weekly unwind night',
+                location='Home',
+                category='together',
+                start_time=(today_base + timedelta(days=4)).replace(hour=20, minute=0),
+                end_time=(today_base + timedelta(days=4)).replace(hour=22, minute=30),
+                all_day=False,
+                recurrence='weekly',
+                reminder_minutes=15,
+            ),
+            Event(
+                calendar_id=cal_home.id,
+                created_by_id=alex.id,
+                title='Rent & Utilities Transfer',
+                description='Monthly apartment utilities & rent',
+                location='',
+                category='home',
+                start_time=(today_base + timedelta(days=3)).replace(hour=10, minute=0),
+                end_time=(today_base + timedelta(days=3)).replace(hour=10, minute=30),
+                all_day=False,
+                recurrence='monthly',
+                reminder_minutes=60,
+            ),
+        ])
+
+        db.session.add_all([
+            SharedNote(
+                calendar_id=cal_us.id,
+                created_by_id=maya.id,
+                text='Pick up flowers & sparkling water before dinner',
+                due_at=today_base.replace(hour=18, minute=0),
+                completed=False,
+            ),
+            SharedNote(
+                calendar_id=cal_us.id,
+                created_by_id=alex.id,
+                text='Pack chargers & playlists for the cabin trip',
+                completed=False,
+            ),
+            SharedNote(
+                calendar_id=cal_home.id,
+                created_by_id=maya.id,
+                completed_by_id=alex.id,
+                text='Order espresso beans & oat milk',
+                completed=True,
+            ),
+        ])
+
+    target = maya if persona == 'maya' else alex
+    target.last_active = utcnow_naive()
+    db.session.commit()
+
+    session.clear()
+    session.permanent = True
+    session['user_id'] = target.id
+
+    return jsonify({'user': target.to_dict(), 'message': f'Signed in to demo as {target.display_name}'}), 200

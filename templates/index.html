@@ -1,303 +1,809 @@
 <!DOCTYPE html>
-<html lang="en">
+<html lang="en" data-theme="light">
 <head>
     <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Calindar - Family Calendar</title>
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+    <title>Calindar — Shared Partner Calendar &amp; Reminders</title>
+    <meta name="description" content="A lightweight reminder and shared calendar app designed for partners.">
+
+    <!-- PWA & Mobile Standalone Metadata -->
     <link rel="manifest" href="/manifest.json">
-    <meta name="theme-color" content="#d4a574">
-    <link rel="apple-touch-icon" href="/static/icons/icon-192x192.png">
+    <meta id="metaThemeColor" name="theme-color" content="#FAF7F2">
+    <meta name="mobile-web-app-capable" content="yes">
     <meta name="apple-mobile-web-app-capable" content="yes">
     <meta name="apple-mobile-web-app-status-bar-style" content="default">
     <meta name="apple-mobile-web-app-title" content="Calindar">
-    
-    <!-- Prevent caching in development -->
-    <meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate">
-    <meta http-equiv="Pragma" content="no-cache">
-    <meta http-equiv="Expires" content="0">
-    
-    <!-- CSS Framework and Icons -->
-    <link href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.0.0/css/all.min.css" rel="stylesheet">
+    <meta name="format-detection" content="telephone=no">
+
+    <link rel="icon" type="image/png" sizes="32x32" href="/static/icons/favicon-32x32.png">
+    <link rel="icon" type="image/png" sizes="192x192" href="/static/icons/icon-192x192.png">
+    <link rel="apple-touch-icon" sizes="180x180" href="/static/icons/apple-touch-icon.png">
+
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link href="https://fonts.googleapis.com/css2?family=DM+Serif+Display:ital@0;1&family=JetBrains+Mono:wght@500;600&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap" rel="stylesheet">
+    <link href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.5.1/css/all.min.css" rel="stylesheet">
     <link href="{{ url_for('static', filename='css/style.css') | cache_bust }}" rel="stylesheet">
-    <link href="{{ url_for('static', filename='css/navigation.css') | cache_bust }}" rel="stylesheet">
-    <link href="{{ url_for('static', filename='css/dropdown-enhancement.css') | cache_bust }}" rel="stylesheet">
 </head>
 <body>
-    <div id="app">
-        <!-- Header -->
-        <header class="header">
-            <div class="container">
-                <h1 class="logo">
-                    <i class="fas fa-leaf"></i>
-                    Calindar
-                </h1>
-                <nav class="nav">
-                    <button id="createCalendarBtn" class="btn btn-primary">
-                        <i class="fas fa-plus"></i>
-                        New Calendar
-                    </button>
-                    <button id="joinCalendarBtn" class="btn btn-secondary">
-                        <i class="fas fa-share-alt"></i>
-                        Join Calendar
-                    </button>
-                    <button id="logoutBtn" class="btn btn-outline" onclick="app.logout()" style="display: none;">
-                        <i class="fas fa-sign-out-alt"></i>
-                        Logout
-                    </button>
-                </nav>
+    <!-- Toast Container -->
+    <div id="toastContainer" class="toast-container" aria-live="polite"></div>
+
+    <!-- =========================================================
+         AUTH / LANDING VIEW (Visible on initial HTML paint — zero blank flash)
+    ========================================================== -->
+    <section id="authView" class="auth-view">
+        <div class="auth-shell">
+            <div class="auth-showcase">
+                <div class="brand-lockup">
+                    <span class="brand-mark" aria-hidden="true">
+                        <span class="ring-a"></span>
+                        <span class="ring-b"></span>
+                    </span>
+                    <span class="brand-name">Calindar</span>
+                </div>
+
+                <h1 class="showcase-headline">One calm space for your <em>shared</em> days.</h1>
+                <p class="showcase-lead">
+                    Built for partners to plan date nights, track schedules, share quick reminders, and stay effortlessly in sync across phones, tablets, and desktop.
+                </p>
+
+                <div class="showcase-features">
+                    <div class="feature-item">
+                        <div class="feature-icon"><i class="fa-solid fa-link"></i></div>
+                        <div>
+                            <h3>8-Character Share Codes</h3>
+                            <p>Create a calendar, share your unique code or native invite link, and sync instantly with your partner.</p>
+                        </div>
+                    </div>
+                    <div class="feature-item">
+                        <div class="feature-icon"><i class="fa-solid fa-mobile-screen-button"></i></div>
+                        <div>
+                            <h3>Installable Phone &amp; Tablet App</h3>
+                            <p>Add to your iOS or Android Home Screen for full-screen standalone access, offline reading, and swipe navigation.</p>
+                        </div>
+                    </div>
+                    <div class="feature-item">
+                        <div class="feature-icon"><i class="fa-solid fa-bell"></i></div>
+                        <div>
+                            <h3>Smart Nudges &amp; Shared To-Dos</h3>
+                            <p>Set timed event alerts and keep a shared reminder list for everyday errands and plans.</p>
+                        </div>
+                    </div>
+                </div>
             </div>
-        </header>
 
-        <!-- Main Content -->
-        <main class="main">
-            <div class="container">
-                <!-- Username Setup Section -->
-                <section id="usernameSection" class="welcome-section">
-                    <div class="welcome-content">
-                        <h2>Welcome to Calindar</h2>
-                        <p id="usernamePrompt">Enter your username to get started</p>
-                        <div class="username-form">
-                            <input type="text" id="usernameInput" placeholder="Enter username" class="username-input">
-                            <div id="usernameStatus" class="username-status"></div>
-                            <button id="registerBtn" class="btn btn-large btn-primary" onclick="app.registerUser()" style="display: none;">
-                                <i class="fas fa-user-plus"></i>
-                                Register
-                            </button>
-                            <button id="loginBtn" class="btn btn-large btn-success" onclick="app.loginUser()" style="display: none;">
-                                <i class="fas fa-sign-in-alt"></i>
-                                Login
-                            </button>
-                        </div>
-                        <div class="username-help">
-                            <p class="help-text">Don't have a username yet? Just start typing to register a new one!</p>
+            <div class="auth-card">
+                <div class="auth-card-top">
+                    <div id="pendingInviteBanner" class="invite-banner" hidden>
+                        <i class="fa-solid fa-envelope-open-text"></i>
+                        <div>
+                            <strong>Calendar Invite Ready</strong>
+                            <span id="pendingInviteText">Sign in or create an account to join automatically.</span>
                         </div>
                     </div>
-                </section>
 
-                <!-- Welcome Section -->
-                <section id="welcomeSection" class="welcome-section" style="display: none;">
-                    <div class="welcome-content">
-                        <h2 id="welcomeTitle">Welcome to Calindar</h2>
-                        <p id="welcomeSubtitle">Create and share calendars with your family and loved ones</p>
-                        <div class="actions">
-                            <button class="btn btn-large btn-primary" onclick="showCreateCalendarModal()">
-                                <i class="fas fa-calendar-plus"></i>
-                                Create New Calendar
-                            </button>
-                            <button class="btn btn-large btn-outline" onclick="showJoinCalendarModal()">
-                                <i class="fas fa-key"></i>
-                                Join with Share Code
-                            </button>
+                    <div class="segmented-tabs" role="tablist">
+                        <button type="button" id="tabLogin" class="seg-tab active" role="tab" aria-selected="true">Sign In</button>
+                        <button type="button" id="tabRegister" class="seg-tab" role="tab" aria-selected="false">Create Account</button>
+                    </div>
+                </div>
+
+                <!-- Sign In Form -->
+                <form id="loginForm" class="auth-form" autocomplete="on">
+                    <div class="field">
+                        <label for="loginUsername">Username</label>
+                        <input type="text" id="loginUsername" name="username" placeholder="e.g. maya" required autocomplete="username" autocapitalize="none" spellcheck="false">
+                    </div>
+                    <div class="field">
+                        <label for="loginPassword">Password / Passcode</label>
+                        <input type="password" id="loginPassword" name="password" placeholder="Enter your password" required autocomplete="current-password">
+                    </div>
+                    <div id="loginError" class="form-error" hidden></div>
+                    <button type="submit" class="btn btn-primary btn-block btn-lg">
+                        <span>Sign In</span>
+                        <i class="fa-solid fa-arrow-right"></i>
+                    </button>
+                </form>
+
+                <!-- Create Account Form -->
+                <form id="registerForm" class="auth-form" autocomplete="on" hidden>
+                    <div class="field">
+                        <label for="regUsername">Choose a Username</label>
+                        <input type="text" id="regUsername" name="username" placeholder="3–24 letters or numbers" required minlength="3" maxlength="24" autocomplete="username" autocapitalize="none" spellcheck="false">
+                        <div id="usernameHint" class="field-hint"></div>
+                    </div>
+                    <div class="field">
+                        <label for="regDisplayName">Your First Name / Nickname</label>
+                        <input type="text" id="regDisplayName" name="display_name" placeholder="Shown to your partner (e.g. Maya)" maxlength="60" autocomplete="name">
+                    </div>
+                    <div class="field">
+                        <label for="regPassword">Password / Passcode</label>
+                        <input type="password" id="regPassword" name="password" placeholder="At least 4 characters" required minlength="4" autocomplete="new-password">
+                    </div>
+                    <div class="field">
+                        <label>Your Signature Color</label>
+                        <div id="regColorSwatches" class="color-swatches" role="radiogroup" aria-label="Avatar color">
+                            <button type="button" class="swatch selected" data-color="#C86D51" style="--sw:#C86D51" aria-label="Terracotta"></button>
+                            <button type="button" class="swatch" data-color="#4E7A65" style="--sw:#4E7A65" aria-label="Sage"></button>
+                            <button type="button" class="swatch" data-color="#7C5C8A" style="--sw:#7C5C8A" aria-label="Plum"></button>
+                            <button type="button" class="swatch" data-color="#3D7A99" style="--sw:#3D7A99" aria-label="Ocean"></button>
+                            <button type="button" class="swatch" data-color="#C98A3B" style="--sw:#C98A3B" aria-label="Amber"></button>
+                            <button type="button" class="swatch" data-color="#B85C74" style="--sw:#B85C74" aria-label="Rose"></button>
                         </div>
                     </div>
-                </section>
+                    <div id="registerError" class="form-error" hidden></div>
+                    <button type="submit" class="btn btn-primary btn-block btn-lg">
+                        <span>Create Account</span>
+                        <i class="fa-solid fa-sparkles"></i>
+                    </button>
+                </form>
 
-                <!-- My Calendars Section -->
-                <section id="calendarsSection" class="calendars-section" style="display: none;">
-                    <div class="section-header">
-                        <h2>My Calendars</h2>
-                        <span id="currentUserName" class="current-user"></span>
-                    </div>
-                    <div id="calendarsList" class="calendars-grid">
-                        <!-- Calendars will be loaded here -->
-                    </div>
-                </section>
-
-                <!-- Calendar View Section -->
-                <section id="calendarView" class="calendar-view" style="display: none;">
-                    <div class="calendar-header">
-                        <button id="backToCalendars" class="btn btn-secondary">
-                            <i class="fas fa-arrow-left"></i>
-                            Back
+                {% if enable_demo %}
+                <div class="auth-demo-box">
+                    <span class="demo-box-label">Instant Live Preview</span>
+                    <div class="demo-box-btns">
+                        <button type="button" class="btn btn-subtle btn-sm" data-demo-persona="maya">
+                            <span class="dot cat-together"></span> Demo as Maya
                         </button>
-                        <h2 id="currentCalendarName">Calendar</h2>
-                        <div class="calendar-actions">
-                            <button id="shareCalendarBtn" class="btn btn-outline">
-                                <i class="fas fa-share"></i>
-                                Share
+                        <button type="button" class="btn btn-subtle btn-sm" data-demo-persona="alex">
+                            <span class="dot cat-schedule"></span> Demo as Alex
+                        </button>
+                    </div>
+                </div>
+                {% endif %}
+
+                <div class="auth-card-footer">
+                    <button type="button" id="authInstallBtn" class="btn-ghost-sm" hidden>
+                        <i class="fa-solid fa-download"></i>
+                        <span>Install App</span>
+                    </button>
+                    <button type="button" id="authThemeToggle" class="btn-ghost-sm">
+                        <i class="fa-solid fa-moon"></i>
+                        <span>Dark Mode</span>
+                    </button>
+                </div>
+            </div>
+        </div>
+    </section>
+
+    <!-- =========================================================
+         MAIN APPLICATION WORKSPACE
+    ========================================================== -->
+    <div id="workspaceView" class="workspace" hidden>
+        <div id="sidebarBackdrop" class="drawer-backdrop" hidden></div>
+
+        <!-- LEFT SIDEBAR -->
+        <aside id="leftSidebar" class="sidebar" aria-label="Calendars and spaces">
+            <div class="sidebar-top">
+                <div class="brand-lockup">
+                    <span class="brand-mark" aria-hidden="true">
+                        <span class="ring-a"></span>
+                        <span class="ring-b"></span>
+                    </span>
+                    <span class="brand-name">Calindar</span>
+                </div>
+                <div class="sidebar-icon-actions">
+                    <button type="button" id="notifToggleBtn" class="icon-btn" title="Enable reminder alerts">
+                        <i class="fa-regular fa-bell"></i>
+                    </button>
+                    <button type="button" id="themeToggleBtn" class="icon-btn" title="Toggle dark mode">
+                        <i class="fa-solid fa-moon"></i>
+                    </button>
+                    <button type="button" id="closeSidebarBtn" class="icon-btn mobile-only" title="Close menu">
+                        <i class="fa-solid fa-xmark"></i>
+                    </button>
+                </div>
+            </div>
+
+            <div class="sidebar-cta">
+                <button type="button" id="newEventPrimaryBtn" class="btn btn-primary btn-block">
+                    <i class="fa-solid fa-plus"></i>
+                    <span>New Event</span>
+                    <kbd class="kbd-hint desktop-only">N</kbd>
+                </button>
+            </div>
+
+            <div class="sidebar-scroll">
+                <!-- PWA Install Card (shown when installable on Android/iOS/Desktop) -->
+                <button type="button" id="installPwaBtn" class="install-pwa-card" hidden>
+                    <span class="install-pwa-icon"><i class="fa-solid fa-mobile-screen-button"></i></span>
+                    <span class="install-pwa-copy">
+                        <strong>Install Calindar App</strong>
+                        <small>Add to Home Screen for instant access</small>
+                    </span>
+                </button>
+
+                <div class="nav-group">
+                    <div class="nav-group-header">
+                        <span>Calendars</span>
+                        <div class="nav-group-btns">
+                            <button type="button" id="openJoinModalBtn" class="chip-action" title="Join with share code">
+                                <i class="fa-solid fa-key"></i> Join
                             </button>
-                            <button id="addEventBtn" class="btn btn-primary">
-                                <i class="fas fa-plus"></i>
-                                Add Event
+                            <button type="button" id="openCreateCalModalBtn" class="chip-action" title="Create new calendar">
+                                <i class="fa-solid fa-plus"></i> New
                             </button>
                         </div>
                     </div>
-                    
-                    <div class="calendar-container">
-                        <div class="calendar-main">
-                            <div id="calendar"></div>
+
+                    <button type="button" id="allCalendarsBtn" class="cal-nav-item active">
+                        <span class="cal-emoji">✨</span>
+                        <span class="cal-item-name">All Shared Spaces</span>
+                        <span id="allEventsCount" class="cal-count">0</span>
+                    </button>
+
+                    <div id="calendarNavList" class="cal-nav-list"></div>
+                </div>
+
+                <!-- Active Calendar Partner Card -->
+                <div id="activeSpaceCard" class="space-card" hidden>
+                    <div class="space-card-header">
+                        <div>
+                            <span class="space-label">Share Code</span>
+                            <div class="space-code-row">
+                                <code id="sidebarShareCode" class="mono-code">----</code>
+                                <button type="button" id="quickCopyCodeBtn" class="icon-btn-sm" title="Copy share code">
+                                    <i class="fa-regular fa-copy"></i>
+                                </button>
+                                <button type="button" id="openShareModalBtn" class="icon-btn-sm" title="Invite partner &amp; share link">
+                                    <i class="fa-solid fa-user-plus"></i>
+                                </button>
+                            </div>
                         </div>
-                        <div class="calendar-sidebar">
-                            <div class="sidebar-section">
-                                <h3><i class="fas fa-clock"></i> Upcoming Events</h3>
-                                <div id="upcomingEvents" class="upcoming-events">
-                                    <div class="loading-placeholder">Loading events...</div>
-                                </div>
-                            </div>
-                            <div class="sidebar-section">
-                                <h3><i class="fas fa-users"></i> Members</h3>
-                                <div id="calendarMembers" class="calendar-members">
-                                    <div class="loading-placeholder">Loading members...</div>
-                                </div>
-                            </div>
+                        <button type="button" id="openCalSettingsBtn" class="icon-btn-sm" title="Calendar settings &amp; export">
+                            <i class="fa-solid fa-sliders"></i>
+                        </button>
+                    </div>
+                    <div class="space-members-wrap">
+                        <span class="space-label">Partners &amp; Members</span>
+                        <div id="sidebarMembersList" class="members-stack"></div>
+                    </div>
+                </div>
+            </div>
+
+            <div class="sidebar-footer">
+                <button type="button" id="openProfileBtn" class="user-pill" title="Edit profile">
+                    <span id="currentUserAvatar" class="avatar">M</span>
+                    <span class="user-pill-info">
+                        <strong id="currentUserDisplay">User</strong>
+                        <small id="currentUserHandle">@user</small>
+                    </span>
+                </button>
+                <button type="button" id="logoutBtn" class="icon-btn" title="Sign out">
+                    <i class="fa-solid fa-right-from-bracket"></i>
+                </button>
+            </div>
+        </aside>
+
+        <!-- CENTER CALENDAR STAGE -->
+        <main class="stage">
+            <!-- Offline Mode Banner -->
+            <div id="offlineBanner" class="offline-banner" hidden>
+                <i class="fa-solid fa-wifi"></i>
+                <span>Offline mode — viewing saved schedule. Live sync will resume automatically.</span>
+            </div>
+
+            <!-- Empty state when user has 0 calendars -->
+            <div id="noCalendarsState" class="empty-hero" hidden>
+                <div class="empty-hero-card">
+                    <div class="empty-hero-icon">💑</div>
+                    <h2 id="emptyWelcomeTitle">Welcome to Calindar!</h2>
+                    <p>Create your first shared calendar to generate an 8-character invite code, or enter a share code from your partner.</p>
+                    <div class="empty-hero-actions">
+                        <button type="button" id="emptyCreateCalBtn" class="btn btn-primary btn-lg">
+                            <i class="fa-solid fa-calendar-plus"></i>
+                            <span>Create Shared Calendar</span>
+                        </button>
+                        <button type="button" id="emptyJoinCalBtn" class="btn btn-secondary btn-lg">
+                            <i class="fa-solid fa-key"></i>
+                            <span>Join with Share Code</span>
+                        </button>
+                    </div>
+                </div>
+            </div>
+
+            <!-- Active Calendar Content -->
+            <div id="calendarStage" class="calendar-stage" hidden>
+                <header class="stage-toolbar">
+                    <div class="toolbar-left">
+                        <button type="button" id="openSidebarBtn" class="icon-btn mobile-only" aria-label="Open spaces menu">
+                            <i class="fa-solid fa-bars"></i>
+                        </button>
+                        <div class="period-nav">
+                            <button type="button" id="prevPeriodBtn" class="icon-btn" aria-label="Previous period">
+                                <i class="fa-solid fa-chevron-left"></i>
+                            </button>
+                            <button type="button" id="todayBtn" class="btn btn-subtle btn-sm desktop-tablet-only">Today</button>
+                            <button type="button" id="nextPeriodBtn" class="icon-btn" aria-label="Next period">
+                                <i class="fa-solid fa-chevron-right"></i>
+                            </button>
+                        </div>
+                        <div class="period-heading-wrap">
+                            <h1 id="periodTitle" class="period-title">December 2026</h1>
+                            <span id="activeCalendarSubtitle" class="period-subtitle">All Shared Spaces</span>
                         </div>
                     </div>
-                </section>
+
+                    <div class="toolbar-right">
+                        <div class="search-box">
+                            <i class="fa-solid fa-magnifying-glass"></i>
+                            <input type="search" id="searchInput" placeholder="Search..." aria-label="Search events">
+                        </div>
+
+                        <div class="view-switcher" role="tablist" aria-label="Calendar view">
+                            <button type="button" class="view-btn active" data-view="month">Month</button>
+                            <button type="button" class="view-btn" data-view="week">Week</button>
+                            <button type="button" class="view-btn" data-view="agenda">Agenda</button>
+                        </div>
+
+                        <button type="button" id="toggleRightPanelBtn" class="icon-btn tablet-only-btn" title="Reminders &amp; day details">
+                            <i class="fa-solid fa-list-check"></i>
+                        </button>
+                    </div>
+                </header>
+
+                <!-- Category Filter Bar -->
+                <div class="category-bar">
+                    <div class="category-pills" id="categoryFilterBar">
+                        <button type="button" class="cat-pill active" data-cat="all">All</button>
+                        <button type="button" class="cat-pill" data-cat="together"><span class="dot cat-together"></span>Together</button>
+                        <button type="button" class="cat-pill" data-cat="reminder"><span class="dot cat-reminder"></span>Reminder</button>
+                        <button type="button" class="cat-pill" data-cat="celebration"><span class="dot cat-celebration"></span>Celebration</button>
+                        <button type="button" class="cat-pill" data-cat="schedule"><span class="dot cat-schedule"></span>Schedule</button>
+                        <button type="button" class="cat-pill" data-cat="home"><span class="dot cat-home"></span>Home</button>
+                    </div>
+                    <div id="syncStatusBadge" class="sync-badge" title="Real-time WebSocket connection">
+                        <span class="status-dot live"></span>
+                        <span id="syncStatusText">Live</span>
+                    </div>
+                </div>
+
+                <!-- Dynamic Calendar Canvas (Month / Week / Agenda + Mobile Inline Day Agenda) -->
+                <div id="calendarCanvas" class="calendar-canvas"></div>
             </div>
         </main>
-    </div>
 
-    <!-- Modals -->
-    <!-- Create Calendar Modal -->
-    <div id="createCalendarModal" class="modal">
-        <div class="modal-content">
-            <div class="modal-header">
-                <h3>Create New Calendar</h3>
-                <button class="modal-close">&times;</button>
+        <!-- RIGHT INSPECTOR: SELECTED DAY + SHARED QUICK REMINDERS -->
+        <aside id="rightPanel" class="inspector" aria-label="Selected day and shared reminders">
+            <div class="inspector-mobile-head drawer-close-head">
+                <strong>Day &amp; Shared Reminders</strong>
+                <button type="button" id="closeRightPanelBtn" class="icon-btn" aria-label="Close panel">
+                    <i class="fa-solid fa-xmark"></i>
+                </button>
             </div>
-            <div class="modal-body">
-                <form id="createCalendarForm">
-                    <div class="form-group">
-                        <label for="calendarName">Calendar Name</label>
-                        <input type="text" id="calendarName" name="name" required placeholder="e.g., Family Calendar">
+
+            <!-- Selected Day Inspector -->
+            <section class="inspector-section">
+                <div class="section-head">
+                    <div>
+                        <span class="eyebrow" id="selectedDayEyebrow">Selected Day</span>
+                        <h2 id="selectedDayTitle">Saturday, Dec 26</h2>
                     </div>
-                    <div class="form-actions">
-                        <button type="button" class="btn btn-secondary" onclick="closeModal('createCalendarModal')">Cancel</button>
-                        <button type="submit" class="btn btn-primary">Create Calendar</button>
+                    <button type="button" id="addOnSelectedDayBtn" class="btn btn-subtle btn-sm">
+                        <i class="fa-solid fa-plus"></i> Add
+                    </button>
+                </div>
+                <div id="selectedDayEvents" class="day-timeline"></div>
+            </section>
+
+            <!-- Shared Quick Reminders / Checklist -->
+            <section class="inspector-section reminders-section">
+                <div class="section-head">
+                    <div>
+                        <span class="eyebrow">Synced Checklist</span>
+                        <h2>Shared Reminders</h2>
+                    </div>
+                    <button type="button" id="clearCompletedNotesBtn" class="text-btn" hidden>Clear done</button>
+                </div>
+
+                <form id="quickNoteForm" class="quick-note-form">
+                    <div class="quick-note-row">
+                        <input type="text" id="quickNoteInput" placeholder="Add a reminder for you two..." maxlength="280" required>
+                        <button type="button" id="toggleNoteDueBtn" class="icon-btn-sm" title="Set optional reminder time">
+                            <i class="fa-regular fa-clock"></i>
+                        </button>
+                        <button type="submit" class="btn btn-primary btn-sm" aria-label="Add reminder">
+                            <i class="fa-solid fa-plus"></i>
+                        </button>
+                    </div>
+                    <div id="quickNoteOptions" class="quick-note-extra" hidden>
+                        <input type="datetime-local" id="quickNoteDue" aria-label="Due date and time">
+                        <select id="quickNoteCalSelect" aria-label="Target calendar"></select>
                     </div>
                 </form>
+
+                <div id="sharedNotesList" class="notes-list"></div>
+            </section>
+
+            <!-- Upcoming Events Summary -->
+            <section class="inspector-section">
+                <div class="section-head">
+                    <div>
+                        <span class="eyebrow">Coming Up</span>
+                        <h2>Next Plans</h2>
+                    </div>
+                </div>
+                <div id="upcomingList" class="upcoming-list"></div>
+            </section>
+        </aside>
+
+        <!-- MOBILE THUMB-FRIENDLY BOTTOM NAVIGATION BAR -->
+        <nav id="mobileBottomNav" class="mobile-bottom-nav" aria-label="Mobile navigation">
+            <button type="button" class="mob-nav-btn active" data-mob-nav="calendar">
+                <i class="fa-regular fa-calendar"></i>
+                <span>Calendar</span>
+            </button>
+            <button type="button" class="mob-nav-btn" data-mob-nav="today">
+                <i class="fa-solid fa-calendar-day"></i>
+                <span>Today</span>
+            </button>
+            <button type="button" class="mob-nav-fab" id="mobileFabAddBtn" aria-label="New Event">
+                <i class="fa-solid fa-plus"></i>
+            </button>
+            <button type="button" class="mob-nav-btn" data-mob-nav="reminders">
+                <span class="mob-icon-wrap">
+                    <i class="fa-solid fa-list-check"></i>
+                    <span id="mobileNotesBadge" class="mob-badge" hidden>0</span>
+                </span>
+                <span>Reminders</span>
+            </button>
+            <button type="button" class="mob-nav-btn" data-mob-nav="spaces">
+                <i class="fa-solid fa-user-group"></i>
+                <span>Spaces</span>
+            </button>
+        </nav>
+    </div>
+
+    <!-- =========================================================
+         MODALS (Desktop Centered / Mobile Native Bottom Sheets)
+    ========================================================== -->
+
+    <!-- Create / Edit Calendar Modal -->
+    <div id="calendarModal" class="modal-backdrop" hidden>
+        <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="calendarModalTitle">
+            <div class="sheet-grabber" aria-hidden="true"></div>
+            <div class="modal-head">
+                <h3 id="calendarModalTitle">Create Shared Calendar</h3>
+                <button type="button" class="icon-btn modal-close-btn" data-close="calendarModal">
+                    <i class="fa-solid fa-xmark"></i>
+                </button>
             </div>
+            <form id="calendarForm" class="modal-body">
+                <input type="hidden" id="calFormId">
+                <div class="field">
+                    <label for="calFormName">Calendar Name</label>
+                    <input type="text" id="calFormName" placeholder="e.g. Maya &amp; Alex, Date Nights, Home" maxlength="100" required>
+                </div>
+                <div class="field">
+                    <label for="calFormDesc">Subtitle / Note (optional)</label>
+                    <input type="text" id="calFormDesc" placeholder="Our shared plans, trips &amp; reminders" maxlength="250">
+                </div>
+                <div class="field">
+                    <label>Icon</label>
+                    <div id="calEmojiPicker" class="emoji-picker">
+                        <button type="button" class="emoji-opt selected" data-emoji="💑">💑</button>
+                        <button type="button" class="emoji-opt" data-emoji="🗓️">🗓️</button>
+                        <button type="button" class="emoji-opt" data-emoji="🏡">🏡</button>
+                        <button type="button" class="emoji-opt" data-emoji="✈️">✈️</button>
+                        <button type="button" class="emoji-opt" data-emoji="🎉">🎉</button>
+                        <button type="button" class="emoji-opt" data-emoji="🌿">🌿</button>
+                        <button type="button" class="emoji-opt" data-emoji="🌙">🌙</button>
+                        <button type="button" class="emoji-opt" data-emoji="☕">☕</button>
+                    </div>
+                </div>
+                <div class="field">
+                    <label>Accent Color</label>
+                    <div id="calColorSwatches" class="color-swatches">
+                        <button type="button" class="swatch selected" data-color="#C86D51" style="--sw:#C86D51"></button>
+                        <button type="button" class="swatch" data-color="#4E7A65" style="--sw:#4E7A65"></button>
+                        <button type="button" class="swatch" data-color="#7C5C8A" style="--sw:#7C5C8A"></button>
+                        <button type="button" class="swatch" data-color="#3D7A99" style="--sw:#3D7A99"></button>
+                        <button type="button" class="swatch" data-color="#C98A3B" style="--sw:#C98A3B"></button>
+                        <button type="button" class="swatch" data-color="#B85C74" style="--sw:#B85C74"></button>
+                    </div>
+                </div>
+
+                <!-- Extra tools shown when editing an existing calendar -->
+                <div id="calSettingsExtras" class="settings-extras" hidden>
+                    <div class="extras-row">
+                        <a id="exportIcsLink" href="#" class="btn btn-subtle btn-sm" download>
+                            <i class="fa-solid fa-download"></i> Export .ics
+                        </a>
+                        <button type="button" id="regenCodeBtn" class="btn btn-subtle btn-sm">
+                            <i class="fa-solid fa-rotate"></i> New Share Code
+                        </button>
+                    </div>
+                    <div class="danger-zone">
+                        <button type="button" id="leaveCalBtn" class="btn btn-danger-outline btn-sm" hidden>
+                            <i class="fa-solid fa-person-walking-arrow-right"></i> Leave Calendar
+                        </button>
+                        <button type="button" id="deleteCalBtn" class="btn btn-danger-outline btn-sm" hidden>
+                            <i class="fa-solid fa-trash"></i> Delete Calendar
+                        </button>
+                    </div>
+                </div>
+
+                <div class="modal-foot">
+                    <button type="button" class="btn btn-subtle" data-close="calendarModal">Cancel</button>
+                    <button type="submit" id="calFormSubmitBtn" class="btn btn-primary">Create Calendar</button>
+                </div>
+            </form>
         </div>
     </div>
 
     <!-- Join Calendar Modal -->
-    <div id="joinCalendarModal" class="modal">
-        <div class="modal-content">
-            <div class="modal-header">
-                <h3>Join Calendar</h3>
-                <button class="modal-close">&times;</button>
+    <div id="joinModal" class="modal-backdrop" hidden>
+        <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="joinModalTitle">
+            <div class="sheet-grabber" aria-hidden="true"></div>
+            <div class="modal-head">
+                <h3 id="joinModalTitle">Join Partner's Calendar</h3>
+                <button type="button" class="icon-btn modal-close-btn" data-close="joinModal">
+                    <i class="fa-solid fa-xmark"></i>
+                </button>
+            </div>
+            <form id="joinForm" class="modal-body">
+                <div class="field">
+                    <label for="joinCodeInput">8-Character Share Code</label>
+                    <input type="text" id="joinCodeInput" class="code-input" placeholder="ABCD-1234" maxlength="12" required autocomplete="off" autocapitalize="characters" spellcheck="false">
+                    <span class="field-hint">Hyphens and spaces are optional.</span>
+                </div>
+                <div id="joinPreviewBox" class="join-preview" hidden></div>
+                <div class="modal-foot">
+                    <button type="button" class="btn btn-subtle" data-close="joinModal">Cancel</button>
+                    <button type="submit" class="btn btn-primary">
+                        <i class="fa-solid fa-user-group"></i> Join Calendar
+                    </button>
+                </div>
+            </form>
+        </div>
+    </div>
+
+    <!-- Share & Members Modal -->
+    <div id="shareModal" class="modal-backdrop" hidden>
+        <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="shareModalTitle">
+            <div class="sheet-grabber" aria-hidden="true"></div>
+            <div class="modal-head">
+                <h3 id="shareModalTitle">Invite Your Partner</h3>
+                <button type="button" class="icon-btn modal-close-btn" data-close="shareModal">
+                    <i class="fa-solid fa-xmark"></i>
+                </button>
             </div>
             <div class="modal-body">
-                <form id="joinCalendarForm">
-                    <div class="form-group">
-                        <label for="shareCode">Share Code</label>
-                        <input type="text" id="shareCode" name="shareCode" required placeholder="Enter 8-character code">
+                <p class="modal-lead">Send this code or invite link to your partner so you can view and edit schedules together in real time.</p>
+
+                <div class="share-box">
+                    <span class="space-label">Share Code</span>
+                    <div class="share-code-big-row">
+                        <code id="modalShareCode" class="share-code-big">----</code>
+                        <div class="share-code-btns">
+                            <button type="button" id="modalCopyCodeBtn" class="btn btn-primary btn-sm">
+                                <i class="fa-regular fa-copy"></i> Copy
+                            </button>
+                            <button type="button" id="nativeShareBtn" class="btn btn-subtle btn-sm" hidden>
+                                <i class="fa-solid fa-arrow-up-from-bracket"></i> Share
+                            </button>
+                        </div>
                     </div>
-                    <div class="form-actions">
-                        <button type="button" class="btn btn-secondary" onclick="closeModal('joinCalendarModal')">Cancel</button>
-                        <button type="submit" class="btn btn-primary">Join Calendar</button>
-                    </div>
-                </form>
+                </div>
+
+                <div class="share-link-row">
+                    <input type="text" id="modalInviteLink" readonly aria-label="Direct invite link">
+                    <button type="button" id="modalCopyLinkBtn" class="btn btn-subtle btn-sm">
+                        <i class="fa-solid fa-link"></i> Copy Link
+                    </button>
+                </div>
+
+                <div class="share-members-section">
+                    <span class="space-label">Members</span>
+                    <div id="modalMembersList" class="modal-members-list"></div>
+                </div>
             </div>
         </div>
     </div>
 
-    <!-- Add Event Modal -->
-    <div id="addEventModal" class="modal">
-        <div class="modal-content">
-            <div class="modal-header">
-                <h3>Add Event</h3>
-                <button class="modal-close">&times;</button>
+    <!-- Add / Edit Event Modal -->
+    <div id="eventModal" class="modal-backdrop" hidden>
+        <div class="modal-card modal-card-lg" role="dialog" aria-modal="true" aria-labelledby="eventModalTitle">
+            <div class="sheet-grabber" aria-hidden="true"></div>
+            <div class="modal-head">
+                <h3 id="eventModalTitle">New Event</h3>
+                <button type="button" class="icon-btn modal-close-btn" data-close="eventModal">
+                    <i class="fa-solid fa-xmark"></i>
+                </button>
             </div>
-            <div class="modal-body">
-                <form id="addEventForm">
-                    <div class="form-group">
-                        <label for="eventTitle">Title</label>
-                        <input type="text" id="eventTitle" name="title" required>
+            <form id="eventForm" class="modal-body">
+                <input type="hidden" id="eventFormId">
+
+                <div class="field">
+                    <label for="eventTitleInput">What's the plan?</label>
+                    <input type="text" id="eventTitleInput" placeholder="e.g. Dinner at Osteria, Anniversary Trip" maxlength="200" required>
+                </div>
+
+                <div class="field-row">
+                    <div class="field">
+                        <label for="eventCalendarSelect">Calendar</label>
+                        <select id="eventCalendarSelect" required></select>
                     </div>
-                    <div class="form-group">
-                        <label for="eventDescription">Description</label>
-                        <textarea id="eventDescription" name="description" rows="3"></textarea>
+                    <div class="field">
+                        <label for="eventCategorySelect">Category</label>
+                        <select id="eventCategorySelect">
+                            <option value="together">💑 Together / Date</option>
+                            <option value="reminder">🔔 Reminder / Errand</option>
+                            <option value="celebration">🎉 Celebration / Milestone</option>
+                            <option value="schedule">🗓️ Personal / Work Schedule</option>
+                            <option value="home">🏡 Home / Bills / Travel</option>
+                        </select>
                     </div>
-                    <div class="form-row">
-                        <div class="form-group">
-                            <label for="eventStartDate">Start Date</label>
-                            <input type="date" id="eventStartDate" name="startDate" required>
+                </div>
+
+                <div class="toggle-row">
+                    <label class="switch-label" for="eventAllDayCheck">
+                        <input type="checkbox" id="eventAllDayCheck">
+                        <span>All-day event</span>
+                    </label>
+                </div>
+
+                <div class="field-row">
+                    <div class="field">
+                        <label for="eventStartDate">Starts</label>
+                        <div class="datetime-split">
+                            <input type="date" id="eventStartDate" required>
+                            <input type="time" id="eventStartTime" value="19:00">
                         </div>
-                        <div class="form-group">
-                            <label for="eventStartTime">Start Time</label>
-                            <input type="time" id="eventStartTime" name="startTime" required>
+                    </div>
+                    <div class="field">
+                        <label for="eventEndDate">Ends</label>
+                        <div class="datetime-split">
+                            <input type="date" id="eventEndDate" required>
+                            <input type="time" id="eventEndTime" value="20:30">
                         </div>
                     </div>
-                    <div class="form-row">
-                        <div class="form-group">
-                            <label for="eventEndDate">End Date</label>
-                            <input type="date" id="eventEndDate" name="endDate" required>
-                        </div>
-                        <div class="form-group">
-                            <label for="eventEndTime">End Time</label>
-                            <input type="time" id="eventEndTime" name="endTime" required>
-                        </div>
+                </div>
+
+                <div class="field-row">
+                    <div class="field">
+                        <label for="eventRecurrenceSelect">Repeat</label>
+                        <select id="eventRecurrenceSelect">
+                            <option value="none">Does not repeat</option>
+                            <option value="daily">Every day</option>
+                            <option value="weekly">Every week</option>
+                            <option value="monthly">Every month</option>
+                            <option value="yearly">Every year (Anniversary / Birthday)</option>
+                        </select>
                     </div>
-                    <div class="form-group">
-                        <label>
-                            <input type="checkbox" id="allDay" name="allDay">
-                            All Day Event
-                        </label>
+                    <div class="field" id="recurrenceUntilField" hidden>
+                        <label for="eventRecurrenceUntil">Repeat Until (optional)</label>
+                        <input type="date" id="eventRecurrenceUntil">
                     </div>
-                    <div class="form-group">
-                        <label for="reminderMinutes">Reminder</label>
-                        <select id="reminderMinutes" name="reminderMinutes">
+                    <div class="field">
+                        <label for="eventReminderSelect">Reminder Alert</label>
+                        <select id="eventReminderSelect">
                             <option value="0">No reminder</option>
                             <option value="5">5 minutes before</option>
                             <option value="15" selected>15 minutes before</option>
                             <option value="30">30 minutes before</option>
                             <option value="60">1 hour before</option>
+                            <option value="120">2 hours before</option>
                             <option value="1440">1 day before</option>
                         </select>
                     </div>
-                    <div class="form-actions">
-                        <button type="button" class="btn btn-secondary" onclick="closeModal('addEventModal')">Cancel</button>
-                        <button type="submit" class="btn btn-primary">Add Event</button>
+                </div>
+
+                <div class="field">
+                    <label for="eventLocationInput">Location (optional)</label>
+                    <input type="text" id="eventLocationInput" placeholder="e.g. Downtown Bistro, Home" maxlength="200">
+                </div>
+
+                <div class="field">
+                    <label for="eventDescInput">Notes (optional)</label>
+                    <textarea id="eventDescInput" rows="2" placeholder="Reservation details, packing list, gift ideas..."></textarea>
+                </div>
+
+                <div id="eventMetaAttribution" class="event-attribution" hidden></div>
+
+                <div class="modal-foot modal-foot-spread">
+                    <div>
+                        <button type="button" id="deleteEventBtn" class="btn btn-danger-outline" hidden>
+                            <i class="fa-solid fa-trash"></i> Delete
+                        </button>
                     </div>
-                </form>
-            </div>
+                    <div class="modal-foot-right">
+                        <button type="button" class="btn btn-subtle" data-close="eventModal">Cancel</button>
+                        <button type="submit" id="eventSubmitBtn" class="btn btn-primary">Save Event</button>
+                    </div>
+                </div>
+            </form>
         </div>
     </div>
 
-    <!-- Share Calendar Modal -->
-    <div id="shareCalendarModal" class="modal">
-        <div class="modal-content">
-            <div class="modal-header">
-                <h3>Share Calendar</h3>
-                <button class="modal-close">&times;</button>
+    <!-- Profile Modal -->
+    <div id="profileModal" class="modal-backdrop" hidden>
+        <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="profileModalTitle">
+            <div class="sheet-grabber" aria-hidden="true"></div>
+            <div class="modal-head">
+                <h3 id="profileModalTitle">Your Profile</h3>
+                <button type="button" class="icon-btn modal-close-btn" data-close="profileModal">
+                    <i class="fa-solid fa-xmark"></i>
+                </button>
+            </div>
+            <form id="profileForm" class="modal-body">
+                <div class="field">
+                    <label for="profDisplayName">Display Name</label>
+                    <input type="text" id="profDisplayName" maxlength="60" required>
+                </div>
+                <div class="field">
+                    <label>Signature Color</label>
+                    <div id="profColorSwatches" class="color-swatches">
+                        <button type="button" class="swatch" data-color="#C86D51" style="--sw:#C86D51"></button>
+                        <button type="button" class="swatch" data-color="#4E7A65" style="--sw:#4E7A65"></button>
+                        <button type="button" class="swatch" data-color="#7C5C8A" style="--sw:#7C5C8A"></button>
+                        <button type="button" class="swatch" data-color="#3D7A99" style="--sw:#3D7A99"></button>
+                        <button type="button" class="swatch" data-color="#C98A3B" style="--sw:#C98A3B"></button>
+                        <button type="button" class="swatch" data-color="#B85C74" style="--sw:#B85C74"></button>
+                    </div>
+                </div>
+                <details class="password-collapse">
+                    <summary>Change Password</summary>
+                    <div class="field">
+                        <label for="profCurrentPw">Current Password</label>
+                        <input type="password" id="profCurrentPw" autocomplete="current-password">
+                    </div>
+                    <div class="field">
+                        <label for="profNewPw">New Password</label>
+                        <input type="password" id="profNewPw" minlength="4" autocomplete="new-password">
+                    </div>
+                </details>
+                <div class="modal-foot">
+                    <button type="button" class="btn btn-subtle" data-close="profileModal">Cancel</button>
+                    <button type="submit" class="btn btn-primary">Save Profile</button>
+                </div>
+            </form>
+        </div>
+    </div>
+
+    <!-- iOS / iPadOS Add to Home Screen Guide Modal -->
+    <div id="iosInstallModal" class="modal-backdrop" hidden>
+        <div class="modal-card modal-card-sm" role="dialog" aria-modal="true" aria-labelledby="iosInstallTitle">
+            <div class="sheet-grabber" aria-hidden="true"></div>
+            <div class="modal-head">
+                <h3 id="iosInstallTitle">Install on iPhone or iPad</h3>
+                <button type="button" class="icon-btn modal-close-btn" data-close="iosInstallModal">
+                    <i class="fa-solid fa-xmark"></i>
+                </button>
             </div>
             <div class="modal-body">
-                <p>Share this code with family and friends:</p>
-                <div class="share-code-container">
-                    <code id="shareCodeDisplay" class="share-code"></code>
-                    <button id="copyShareCode" class="btn btn-outline">
-                        <i class="fas fa-copy"></i>
-                        Copy
-                    </button>
+                <p class="modal-lead">Add Calindar to your Home Screen for a full-screen app experience and offline schedule access:</p>
+                <ol class="ios-steps">
+                    <li>Tap the <strong>Share</strong> button <i class="fa-solid fa-arrow-up-from-bracket"></i> in Safari's toolbar.</li>
+                    <li>Scroll down and tap <strong>Add to Home Screen</strong> <i class="fa-regular fa-square-plus"></i>.</li>
+                    <li>Tap <strong>Add</strong> in the top-right corner.</li>
+                </ol>
+                <div class="modal-foot">
+                    <button type="button" class="btn btn-primary btn-block" data-close="iosInstallModal">Got It</button>
                 </div>
-                <p class="share-note">Anyone with this code can view and add events to this calendar.</p>
             </div>
         </div>
     </div>
 
-    <!-- Loading Overlay -->
-    <div id="loadingOverlay" class="loading-overlay" style="display: none;">
-        <div class="loading-spinner">
-            <i class="fas fa-spinner fa-spin"></i>
-            <p>Loading...</p>
+    <!-- Custom Confirm Dialog -->
+    <div id="confirmModal" class="modal-backdrop" hidden>
+        <div class="modal-card modal-card-sm" role="alertdialog" aria-modal="true" aria-labelledby="confirmTitle">
+            <div class="sheet-grabber" aria-hidden="true"></div>
+            <div class="modal-head">
+                <h3 id="confirmTitle">Confirm Action</h3>
+            </div>
+            <div class="modal-body">
+                <p id="confirmMessage" class="modal-lead"></p>
+                <div class="modal-foot">
+                    <button type="button" id="confirmCancelBtn" class="btn btn-subtle">Cancel</button>
+                    <button type="button" id="confirmOkBtn" class="btn btn-danger">Confirm</button>
+                </div>
+            </div>
         </div>
     </div>
 
-    <!-- Scripts -->
-    <script src="https://cdnjs.cloudflare.com/ajax/libs/socket.io/4.7.2/socket.io.js"></script>
-    <script src="{{ url_for('static', filename='js/reminder-service.js') | cache_bust }}"></script>
-    <script src="{{ url_for('static', filename='js/calendar.js') | cache_bust }}"></script>
-    <script src="{{ url_for('static', filename='js/app.js') | cache_bust }}"></script>
-    <script>
-        // Register service worker for PWA
-        if ('serviceWorker' in navigator) {
-            window.addEventListener('load', () => {
-                navigator.serviceWorker.register('/sw.js')
-                    .then(registration => console.log('SW registered'))
-                    .catch(error => console.log('SW registration failed'));
-            });
-        }
-    </script>
+    <script defer src="https://cdnjs.cloudflare.com/ajax/libs/socket.io/4.7.5/socket.io.min.js"></script>
+    <script defer src="{{ url_for('static', filename='js/app.js') | cache_bust }}"></script>
 </body>
 </html>

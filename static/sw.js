@@ -1,242 +1,128 @@
-const CACHE_NAME = 'calindar-v1';
-const urlsToCache = [
+const SHELL_CACHE = 'calindar-shell-v4';
+const RUNTIME_CACHE = 'calindar-runtime-v4';
+
+const PRECACHE_URLS = [
     '/',
+    '/manifest.json',
     '/static/css/style.css',
-    '/static/css/dropdown-enhancement.css',
-    '/static/js/calendar.js',
     '/static/js/app.js',
-    '/static/js/shared-calendar.js',
-    '/static/js/reminder-service.js',
     '/static/icons/icon-192x192.png',
-    '/static/icons/icon-512x512.png'
+    '/static/icons/icon-512x512.png',
+    '/static/icons/icon-maskable-192x192.png',
+    '/static/icons/icon-maskable-512x512.png',
+    '/static/icons/apple-touch-icon.png',
+    '/static/icons/favicon-32x32.png',
 ];
 
-// Install event - cache resources
+const ALLOWED_CDN_HOSTS = new Set([
+    'cdnjs.cloudflare.com',
+    'fonts.googleapis.com',
+    'fonts.gstatic.com',
+]);
+
 self.addEventListener('install', (event) => {
-    console.log('Service Worker: Installing...');
     event.waitUntil(
-        caches.open(CACHE_NAME)
-            .then((cache) => {
-                console.log('Service Worker: Caching files');
-                return cache.addAll(urlsToCache);
-            })
-            .then(() => {
-                console.log('Service Worker: Files cached successfully');
-                return self.skipWaiting(); // Activate immediately
-            })
+        caches.open(SHELL_CACHE)
+            .then((cache) => cache.addAll(PRECACHE_URLS))
+            .then(() => self.skipWaiting())
     );
 });
 
-// Activate event - clean up old caches
 self.addEventListener('activate', (event) => {
-    console.log('Service Worker: Activating...');
+    const keep = new Set([SHELL_CACHE, RUNTIME_CACHE]);
     event.waitUntil(
-        caches.keys().then((cacheNames) => {
-            return Promise.all(
-                cacheNames.map((cacheName) => {
-                    if (cacheName !== CACHE_NAME) {
-                        console.log('Service Worker: Deleting old cache:', cacheName);
-                        return caches.delete(cacheName);
-                    }
-                })
+        caches.keys()
+            .then((keys) => Promise.all(
+                keys.filter((k) => !keep.has(k)).map((k) => caches.delete(k))
+            ))
+            .then(() => self.clients.claim())
+    );
+});
+
+self.addEventListener('fetch', (event) => {
+    const req = event.request;
+    if (req.method !== 'GET') return;
+
+    const url = new URL(req.url);
+
+    // Never intercept dynamic API or Socket.IO endpoints
+    if (url.origin === self.location.origin) {
+        if (url.pathname.startsWith('/api/') || url.pathname.startsWith('/socket.io/')) {
+            return;
+        }
+
+        // Network-first for HTML navigations; update shell cache and fall back offline
+        if (req.mode === 'navigate' || url.pathname === '/') {
+            event.respondWith(
+                fetch(req)
+                    .then((res) => {
+                        if (res && res.ok) {
+                            const copy = res.clone();
+                            caches.open(SHELL_CACHE).then((c) => c.put('/', copy));
+                        }
+                        return res;
+                    })
+                    .catch(async () => {
+                        const cached = await caches.match('/');
+                        return cached || new Response('Offline', { status: 503 });
+                    })
             );
-        }).then(() => {
-            console.log('Service Worker: Activated');
-            return self.clients.claim(); // Take control immediately
+            return;
+        }
+
+        // Stale-while-revalidate for local static assets & manifest
+        if (url.pathname.startsWith('/static/') || url.pathname === '/manifest.json' || url.pathname === '/favicon.ico') {
+            event.respondWith(staleWhileRevalidate(SHELL_CACHE, req));
+            return;
+        }
+    }
+
+    // Cache fonts, icons, and Socket.IO client from trusted CDNs for offline mobile use
+    if (ALLOWED_CDN_HOSTS.has(url.hostname)) {
+        event.respondWith(staleWhileRevalidate(RUNTIME_CACHE, req));
+    }
+});
+
+async function staleWhileRevalidate(cacheName, request) {
+    const cache = await caches.open(cacheName);
+    const cached = await cache.match(request, { ignoreSearch: false }) || await cache.match(request, { ignoreSearch: true });
+    const fetchPromise = fetch(request)
+        .then((networkRes) => {
+            if (networkRes && (networkRes.status === 200 || networkRes.type === 'opaque')) {
+                cache.put(request, networkRes.clone());
+            }
+            return networkRes;
+        })
+        .catch(() => cached);
+    return cached || fetchPromise;
+}
+
+self.addEventListener('message', (event) => {
+    const data = event.data || {};
+    if (data.type === 'SKIP_WAITING') {
+        self.skipWaiting();
+    } else if (data.type === 'SHOW_NOTIFICATION' && data.title) {
+        event.waitUntil(
+            self.registration.showNotification(data.title, {
+                body: data.body || '',
+                icon: '/static/icons/icon-192x192.png',
+                badge: '/static/icons/icon-192x192.png',
+                vibrate: [160, 80, 160],
+                tag: data.tag || 'calindar-reminder',
+                data: { url: '/' },
+            })
+        );
+    }
+});
+
+self.addEventListener('notificationclick', (event) => {
+    event.notification.close();
+    event.waitUntil(
+        self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then((clientList) => {
+            for (const client of clientList) {
+                if ('focus' in client) return client.focus();
+            }
+            if (self.clients.openWindow) return self.clients.openWindow('/');
         })
     );
 });
-
-// Fetch event - serve from cache when offline
-self.addEventListener('fetch', (event) => {
-    event.respondWith(
-        caches.match(event.request)
-            .then((response) => {
-                // Return cached version or fetch from network
-                return response || fetch(event.request);
-            }
-        )
-    );
-});
-
-// Background sync for reminders
-self.addEventListener('sync', (event) => {
-    console.log('Service Worker: Background sync triggered:', event.tag);
-    
-    if (event.tag === 'reminder-sync') {
-        event.waitUntil(
-            checkRemindersInBackground()
-        );
-    }
-});
-
-// Push notifications for reminders
-self.addEventListener('push', (event) => {
-    console.log('Service Worker: Push received');
-    
-    let notificationData = {
-        title: '🔔 Calindar Reminder',
-        body: 'You have an upcoming event!',
-        icon: '/static/icons/icon-192x192.png',
-        badge: '/static/icons/icon-192x192.png'
-    };
-
-    if (event.data) {
-        try {
-            notificationData = { ...notificationData, ...event.data.json() };
-        } catch (e) {
-            notificationData.body = event.data.text();
-        }
-    }
-    
-    const options = {
-        body: notificationData.body,
-        icon: notificationData.icon,
-        badge: notificationData.badge,
-        vibrate: [200, 100, 200],
-        tag: 'calindar-reminder',
-        requireInteraction: true,
-        data: {
-            dateOfArrival: Date.now(),
-            url: '/'
-        },
-        actions: [
-            {
-                action: 'view',
-                title: 'View Calendar'
-            },
-            {
-                action: 'dismiss',
-                title: 'Dismiss'
-            }
-        ]
-    };
-
-    event.waitUntil(
-        self.registration.showNotification(notificationData.title, options)
-    );
-});
-
-// Periodic background sync for PWA reminders
-self.addEventListener('periodicsync', (event) => {
-    console.log('Service Worker: Periodic background sync:', event.tag);
-    
-    if (event.tag === 'reminder-check') {
-        event.waitUntil(
-            checkRemindersInBackground()
-        );
-    }
-});
-
-// Background reminder checking
-async function checkRemindersInBackground() {
-    console.log('Service Worker: Checking reminders in background...');
-    
-    try {
-        // Get reminders from IndexedDB or localStorage
-        const reminders = await getStoredReminders();
-        const now = new Date();
-        
-        for (const reminder of reminders) {
-            const reminderTime = new Date(reminder.reminderTime);
-            
-            if (!reminder.notified && now >= reminderTime) {
-                // Trigger notification
-                await self.registration.showNotification('🔔 Calindar Reminder', {
-                    body: `"${reminder.title}" starts in ${reminder.reminderMinutes} minutes`,
-                    icon: '/static/icons/icon-192x192.png',
-                    badge: '/static/icons/icon-192x192.png',
-                    vibrate: [200, 100, 200],
-                    tag: `reminder-${reminder.eventId}`,
-                    requireInteraction: true,
-                    data: {
-                        eventId: reminder.eventId,
-                        url: '/'
-                    }
-                });
-                
-                // Mark as notified
-                reminder.notified = true;
-                await updateStoredReminder(reminder);
-                
-                console.log('Service Worker: Background reminder triggered for:', reminder.title);
-            }
-        }
-    } catch (error) {
-        console.error('Service Worker: Error checking background reminders:', error);
-    }
-}
-
-// Helper functions for reminder storage
-async function getStoredReminders() {
-    return new Promise((resolve) => {
-        const request = indexedDB.open('CalindarDB', 1);
-        
-        request.onerror = () => resolve([]);
-        
-        request.onsuccess = (event) => {
-            const db = event.target.result;
-            if (!db.objectStoreNames.contains('reminders')) {
-                resolve([]);
-                return;
-            }
-            
-            const transaction = db.transaction(['reminders'], 'readonly');
-            const store = transaction.objectStore('reminders');
-            const getAll = store.getAll();
-            
-            getAll.onsuccess = () => resolve(getAll.result || []);
-            getAll.onerror = () => resolve([]);
-        };
-        
-        request.onupgradeneeded = (event) => {
-            const db = event.target.result;
-            if (!db.objectStoreNames.contains('reminders')) {
-                db.createObjectStore('reminders', { keyPath: 'eventId' });
-            }
-        };
-    });
-}
-
-async function updateStoredReminder(reminder) {
-    return new Promise((resolve) => {
-        const request = indexedDB.open('CalindarDB', 1);
-        
-        request.onsuccess = (event) => {
-            const db = event.target.result;
-            const transaction = db.transaction(['reminders'], 'readwrite');
-            const store = transaction.objectStore('reminders');
-            store.put(reminder);
-            resolve();
-        };
-        
-        request.onerror = () => resolve();
-    });
-}
-
-// Handle notification click
-self.addEventListener('notificationclick', (event) => {
-    console.log('Service Worker: Notification clicked');
-    
-    event.notification.close();
-
-    if (event.action === 'explore') {
-        // Open the app
-        event.waitUntil(
-            clients.openWindow('/')
-        );
-    }
-});
-
-// Function to check reminders in background
-async function checkReminders() {
-    console.log('Service Worker: Checking reminders in background');
-    
-    try {
-        // This would typically fetch from your API
-        // For now, we'll just log that we're checking
-        console.log('Service Worker: Background reminder check completed');
-    } catch (error) {
-        console.error('Service Worker: Error checking reminders:', error);
-    }
-}

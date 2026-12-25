@@ -1,79 +1,127 @@
-from flask import Flask, request
-from flask_migrate import Migrate
-from flask_cors import CORS
-from flask_socketio import SocketIO
-from config import config
+import logging
+import mimetypes
 import os
+import time
+from flask import Flask, jsonify, request
+from flask_socketio import SocketIO
+from sqlalchemy import event
+from sqlalchemy.engine import Engine
+from werkzeug.middleware.proxy_fix import ProxyFix
+from config import config
 
-# Initialize extensions
-migrate = Migrate()
-cors = CORS()
+# Ensure accurate MIME types across Windows & minimal container registries
+# (Windows Registry often maps .js to text/plain, which browsers block under X-Content-Type-Options: nosniff)
+mimetypes.add_type('application/javascript', '.js')
+mimetypes.add_type('application/javascript', '.mjs')
+mimetypes.add_type('text/css', '.css')
+mimetypes.add_type('image/svg+xml', '.svg')
+mimetypes.add_type('image/png', '.png')
+mimetypes.add_type('application/manifest+json', '.webmanifest')
+
 socketio = SocketIO()
 
-def create_app(config_name=None):
+
+@event.listens_for(Engine, 'connect')
+def _configure_sqlite_connection(dbapi_connection, _connection_record):
+    """Enable WAL concurrency, busy timeout, and foreign key cascades on SQLite."""
+    module_name = type(dbapi_connection).__module__
+    if 'sqlite' in module_name:
+        cursor = dbapi_connection.cursor()
+        cursor.execute('PRAGMA foreign_keys=ON;')
+        cursor.execute('PRAGMA busy_timeout=5000;')
+        try:
+            cursor.execute('PRAGMA journal_mode=WAL;')
+            cursor.execute('PRAGMA synchronous=NORMAL;')
+        except Exception:
+            pass
+        cursor.close()
+
+
+def create_app(config_name: str | None = None) -> Flask:
     app = Flask(__name__, static_folder='../static', template_folder='../templates')
-    
-    # Load configuration
-    config_name = config_name or os.environ.get('FLASK_ENV', 'default')
-    
-    # Set production config if we detect Railway environment
-    if os.environ.get('RAILWAY_ENVIRONMENT'):
-        config_name = 'production'
-    
-    app.config.from_object(config[config_name])
-    
-    # Enable sessions
-    app.config['SESSION_TYPE'] = 'filesystem'
-    
-    # Import models to get db instance
+
+    resolved_config = config_name or os.environ.get('FLASK_ENV', 'default')
+    if resolved_config not in config:
+        resolved_config = 'default'
+    app.config.from_object(config[resolved_config])
+
+    # Support reverse proxies (Nginx, Cloudflare, Render, Railway, Fly.io, Docker)
+    app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1, x_host=1, x_prefix=1)
+
+    if not app.debug and not app.testing:
+        logging.basicConfig(
+            level=logging.INFO,
+            format='%(asctime)s [%(levelname)s] %(name)s: %(message)s',
+        )
+
     from app.models import db
-    
-    # Initialize extensions with app
     db.init_app(app)
-    migrate.init_app(app, db)
-    cors.init_app(app)
-    socketio.init_app(app, 
-                     cors_allowed_origins="*", 
-                     async_mode='gevent',
-                     logger=True, 
-                     engineio_logger=True)
-    
-    # Register blueprints
+
+    cors_origins = app.config.get('CORS_ORIGINS', '*')
+    if isinstance(cors_origins, str) and ',' in cors_origins:
+        cors_origins = [o.strip() for o in cors_origins.split(',') if o.strip()]
+
+    socketio.init_app(
+        app,
+        cors_allowed_origins=cors_origins,
+        async_mode='threading',
+        ping_interval=25,
+        ping_timeout=60,
+        logger=False,
+        engineio_logger=False,
+    )
+
     from app.api import api_bp
     from app.main import main_bp
-    
+    from app.socket_events import register_socket_events
+    from app.security import apply_security_headers, rate_limiter, verify_same_origin_for_mutations
+
+    if app.testing:
+        rate_limiter.clear()
+
+    register_socket_events(socketio)
     app.register_blueprint(api_bp, url_prefix='/api')
     app.register_blueprint(main_bp)
-    
-    # Add template filter for cache-busting
-    import time
+
+    app.before_request(verify_same_origin_for_mutations)
+    app.after_request(apply_security_headers)
+
+    with app.app_context():
+        db.create_all()
+
     @app.template_filter('cache_bust')
-    def cache_bust_filter(filename):
-        """Add timestamp to filename for cache busting in development"""
-        if app.debug:
-            try:
-                # Try to get file modification time for more accurate cache busting
-                file_path = os.path.join(app.static_folder, filename.replace('/', os.sep))
-                if os.path.exists(file_path):
-                    mtime = int(os.path.getmtime(file_path))
-                    return f"{filename}?v={mtime}&t={int(time.time())}"
-            except:
-                pass
-            # Fallback to timestamp
-            return f"{filename}?v={int(time.time())}&bust=1"
-        return filename
-    
-    # Add cache-busting headers for development
-    @app.after_request
-    def after_request(response):
-        # Disable caching for static files and templates in development
-        if app.config.get('ENV') == 'development' or app.debug:
-            if request.endpoint == 'static' or request.endpoint == 'main.index':
-                response.headers['Cache-Control'] = 'no-cache, no-store, must-revalidate, max-age=0'
-                response.headers['Pragma'] = 'no-cache'
-                response.headers['Expires'] = '0'
-                response.headers['Last-Modified'] = time.strftime('%a, %d %b %Y %H:%M:%S GMT', time.gmtime())
-                response.headers['ETag'] = f'"dev-{int(time.time())}"'
-        return response
-    
+    def cache_bust_filter(filename: str) -> str:
+        try:
+            file_path = os.path.join(app.static_folder, filename.replace('/', os.sep))
+            if os.path.exists(file_path):
+                return f'{filename}?v={int(os.path.getmtime(file_path))}'
+        except OSError:
+            pass
+        return f'{filename}?v={int(time.time())}'
+
+    @app.errorhandler(404)
+    def handle_404(err):
+        if request.path.startswith('/api/'):
+            return jsonify({'error': 'Resource not found'}), 404
+        return err
+
+    @app.errorhandler(405)
+    def handle_405(err):
+        if request.path.startswith('/api/'):
+            return jsonify({'error': 'Method not allowed'}), 405
+        return err
+
+    @app.errorhandler(413)
+    def handle_413(err):
+        if request.path.startswith('/api/'):
+            return jsonify({'error': 'Request payload is too large'}), 413
+        return err
+
+    @app.errorhandler(500)
+    def handle_500(err):
+        app.logger.exception('Unhandled server error: %s', err)
+        if request.path.startswith('/api/'):
+            return jsonify({'error': 'Internal server error'}), 500
+        return err
+
     return app

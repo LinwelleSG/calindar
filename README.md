@@ -1,205 +1,99 @@
-# Calindar - Family Calendar PWA
+# Calindar
 
-A lightweight Progressive Web Application (PWA) for family and partner calendar sharing built with Python Flask.
+A lightweight, installable Progressive Web App (PWA) for shared partner calendars and reminders. Create shared spaces, invite your significant other with an 8-character share code or native mobile share link, coordinate schedules across phones, tablets, and desktop, and keep a real-time synced reminder checklist.
 
-## Features
+## Key Features
 
-- 📅 **Calendar Management**: Create and manage multiple calendars
-- 🔗 **Easy Sharing**: Generate unique share codes to invite family members
-- ⚡ **Real-time Sync**: Live updates across all connected devices using WebSockets
-- 📱 **PWA Support**: Install as a mobile app with offline capabilities
-- 🔔 **Reminders**: Set custom reminders for events
-- 📊 **Event Management**: Create, edit, and delete events with detailed information
-- 🎨 **Responsive Design**: Works seamlessly on desktop and mobile devices
+- **Mobile, Tablet & Desktop PWA**:
+  - Installable on **iOS / iPadOS** (*Add to Home Screen* with full safe-area & `100dvh` viewport support), **Android** (separate `any` and `maskable` icons + app shortcuts), and **Desktop**.
+  - Thumb-friendly mobile bottom navigation bar, compact phone Month view with inline selected-day timeline, native bottom-sheet modals, horizontal swipe navigation, and OS share sheet integration (`navigator.share`).
+  - Offline shell & runtime asset caching via `/sw.js` plus automatic local schedule snapshots for offline browsing.
+- **Instant Share Codes & Invite Links**: Unambiguous 8-character share codes (`ABCD-1234`) and direct `/join/<code>` links with live preview, code rotation, and ownership transfer.
+- **Real-Time WebSocket Sync & Presence**: Instant updates when either partner adds/edits an event, checks off a reminder, or joins a space—complete with live online presence dots.
+- **Rich Scheduling & Shared Reminders**:
+  - Single-day, all-day, and multi-day events across **Month**, **Week**, and **Agenda** views.
+  - Built-in recurrence (`daily`, `weekly`, `monthly`, `yearly`), color-coded categories, creator attribution, and RFC 5545 **`.ics` export**.
+  - Synced **Shared Reminders** checklist with optional due-time alerts and Service Worker notifications.
+- **Production Hardened**:
+  - Werkzeug password hashing, strict calendar membership authorization, same-origin CSRF mutation checks, sliding-window auth/share-code rate limiting, security headers (`HSTS`, `X-Frame-Options`, `nosniff`, `Permissions-Policy`), `ProxyFix` reverse-proxy support, SQLite WAL concurrency tuning, and PostgreSQL compatibility.
 
 ## Project Structure
 
-```
+```text
 calindar/
 ├── app/
-│   ├── __init__.py              # Flask app factory
-│   ├── models.py                # Database models
+│   ├── __init__.py            # Flask + SQLAlchemy (WAL) + Socket.IO + ProxyFix factory
+│   ├── models.py              # User, Calendar, UserCalendar, Event, SharedNote
+│   ├── security.py            # Rate limiter, CSRF origin check, security headers
+│   ├── socket_events.py       # Real-time room sync & live partner presence
 │   ├── api/
-│   │   ├── __init__.py
-│   │   ├── calendar_routes.py   # Calendar API endpoints
-│   │   └── event_routes.py      # Event API endpoints with WebSocket
+│   │   ├── auth_utils.py      # Session auth & membership guards
+│   │   ├── user_routes.py     # Register, login, profile, gated demo endpoints
+│   │   ├── calendar_routes.py # Calendars, share codes, members, .ics export
+│   │   └── event_routes.py    # Events & shared quick reminders endpoints
 │   └── main/
-│       ├── __init__.py
-│       └── routes.py            # Main routes and PWA manifest
+│       └── routes.py          # App shell, invite redirects, /sw.js, /manifest.json
 ├── static/
-│   ├── css/
-│   │   └── style.css           # Main stylesheet
-│   ├── js/
-│   │   ├── app.js              # Main application logic
-│   │   ├── calendar.js         # Calendar widget
-│   │   └── shared-calendar.js  # Shared calendar functionality
-│   └── icons/                  # PWA icons (add your own)
+│   ├── css/style.css          # Mobile-first & desktop responsive styles (light/dark)
+│   ├── js/app.js              # SPA calendar engine, offline cache, swipe & PWA flows
+│   ├── icons/                 # Standard, maskable, Apple touch (180px) & favicon PNGs
+│   └── sw.js                  # Offline-capable PWA service worker
 ├── templates/
-│   ├── index.html              # Main application interface
-│   ├── calendar.html           # Shared calendar view
-│   └── sw.js                   # Service worker for PWA
-├── requirements.txt            # Python dependencies
-├── config.py                   # Application configuration
-├── app.py                      # Application entry point
-└── .env                        # Environment variables
+│   └── index.html             # Responsive PWA HTML shell
+├── tests/
+│   └── test_app.py            # Automated API, security, PWA & WebSocket test suite
+├── app.py                     # Main entry point
+├── config.py                  # Development, Production & Testing configurations
+├── gunicorn.conf.py           # Production Gunicorn threaded worker config
+├── Dockerfile / Procfile      # Container & PaaS deployment definitions
+└── requirements.txt           # Python dependencies
 ```
 
-## Installation & Setup
+## Local Development
 
-1. **Install Python dependencies:**
-   ```bash
-   pip install -r requirements.txt
-   ```
+```bash
+python -m venv .venv
+# Windows: .venv\Scripts\activate  |  macOS/Linux: source .venv/bin/activate
+pip install -r requirements.txt
 
-2. **Set up environment variables:**
-   - Edit `.env` file with your preferred settings
-   - Change the `SECRET_KEY` in production
-
-3. **Initialize the database:**
-   ```bash
-   python app.py
-   ```
-   The app will automatically create the SQLite database and tables.
-
-4. **Run the application:**
-   ```bash
-   python app.py
-   ```
-   
-   The app will be available at `http://127.0.0.1:5000`
-
-## Usage
-
-### Creating a Calendar
-1. Click "Create New Calendar" on the homepage
-2. Enter a calendar name
-3. A unique 8-character share code will be generated
-
-### Sharing a Calendar
-1. Open your calendar
-2. Click the "Share" button
-3. Copy the share code and send it to family members
-4. Others can join using "Join with Share Code"
-
-### Adding Events
-1. Open a calendar
-2. Click "Add Event"
-3. Fill in event details including:
-   - Title and description
-   - Start/end dates and times
-   - All-day event option
-   - Reminder settings (5 min to 1 day before)
-
-### Real-time Updates
-- All connected users see updates instantly
-- Events added, modified, or deleted sync across all devices
-- No manual refresh needed
-
-## Technical Details
-
-### Backend (Python Flask)
-- **Flask**: Web framework
-- **SQLAlchemy**: Database ORM
-- **Flask-SocketIO**: Real-time WebSocket communication
-- **Flask-Migrate**: Database migrations
-- **SQLite**: Default database (easily configurable to PostgreSQL/MySQL)
-
-### Frontend
-- **Vanilla JavaScript**: No heavy frameworks, lightweight and fast
-- **WebSocket**: Real-time updates
-- **Service Worker**: PWA offline functionality
-- **CSS Grid/Flexbox**: Responsive design
-- **Font Awesome**: Icons
-
-### Database Schema
-- **Calendar**: Stores calendar information and share codes
-- **Event**: Stores event details with foreign key to calendar
-- **Reminder**: Stores reminder settings for events
-
-### PWA Features
-- Installable on mobile devices
-- Offline capability with service worker
-- App-like experience
-- Custom icons and splash screens
-
-## API Endpoints
-
-### Calendars
-- `POST /api/calendars` - Create new calendar
-- `GET /api/calendars/{share_code}` - Get calendar by share code
-- `GET /api/calendars/{id}/events` - Get events for calendar
-
-### Events
-- `POST /api/events` - Create new event
-- `GET /api/events/{id}` - Get event details
-- `PUT /api/events/{id}` - Update event
-- `DELETE /api/events/{id}` - Delete event
-
-### WebSocket Events
-- `event_created` - Broadcast when event is created
-- `event_updated` - Broadcast when event is updated
-- `event_deleted` - Broadcast when event is deleted
-- `join_calendar` - Join calendar room for updates
-
-## Customization
-
-### Adding Icons
-Place your PWA icons in `static/icons/`:
-- `icon-192x192.png` - For mobile home screen
-- `icon-512x512.png` - For app install prompt
-
-### Changing Colors
-Edit the CSS variables in `static/css/style.css`:
-```css
-:root {
-    --primary-color: #2196F3;
-    --secondary-color: #1976D2;
-    /* Add more custom colors */
-}
+python app.py
 ```
 
-### Database Configuration
-For production, update the database URL in `.env`:
-```
-DATABASE_URL=postgresql://user:password@localhost/calindar
+Run the automated test suite:
+
+```bash
+python -m unittest discover -s tests -v
 ```
 
 ## Production Deployment
 
-1. **Set environment variables:**
+> **Important**: PWAs require **HTTPS** in production (except on `localhost`) for Service Workers, install prompts, and mobile notifications to activate. Terminate TLS at your cloud platform or reverse proxy (Caddy / Nginx / Cloudflare).
+
+### Option A: Gunicorn (VPS / Render / Railway / Fly.io)
+
+1. Copy `.env.example` to `.env` and configure production environment variables:
+   ```ini
+   FLASK_ENV=production
+   SECRET_KEY=<64-char-random-hex>
+   DATABASE_URL=postgresql://user:password@host:5432/calindar
+   # Or persistent SQLite volume: DATABASE_URL=sqlite:///calindar.db
+   SESSION_COOKIE_SECURE=true
+   ENABLE_DEMO_MODE=false
+   ```
+2. Start with Gunicorn using `gunicorn.conf.py` (1 multi-threaded `gthread` worker preserves in-memory WebSocket rooms while handling concurrent connections):
    ```bash
-   export FLASK_ENV=production
-   export SECRET_KEY=your-very-secret-production-key
-   export DATABASE_URL=your-production-database-url
+   gunicorn -c gunicorn.conf.py app:app
    ```
 
-2. **Use a production WSGI server:**
-   ```bash
-   gunicorn --worker-class eventlet -w 1 app:app
-   ```
+### Option B: Docker
 
-3. **Set up a reverse proxy (Nginx) for HTTPS**
-
-## Contributing
-
-1. Fork the repository
-2. Create a feature branch
-3. Make your changes
-4. Test thoroughly
-5. Submit a pull request
-
-## License
-
-This project is open source and available under the MIT License.
-
-## Future Enhancements
-
-- [ ] User authentication and personal accounts
-- [ ] Email/SMS notifications for reminders
-- [ ] Calendar export (iCal format)
-- [ ] Event categories and color coding
-- [ ] Recurring events
-- [ ] File attachments for events
-- [ ] Integration with Google Calendar
-- [ ] Multiple timezone support
-- [ ] Dark mode theme
+```bash
+docker build -t calindar .
+docker run -d \
+  --name calindar \
+  -p 5000:5000 \
+  -e SECRET_KEY="$(python -c 'import secrets; print(secrets.token_hex(32))')" \
+  -e SESSION_COOKIE_SECURE=true \
+  -v calindar_data:/srv/calindar/instance \
+  calindar
+```

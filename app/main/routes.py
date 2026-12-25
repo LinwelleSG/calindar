@@ -1,99 +1,113 @@
-from flask import render_template, jsonify, request, redirect, url_for, current_app
+import os
+from datetime import datetime, timezone
+from flask import current_app, jsonify, redirect, render_template, send_from_directory
 from . import main_bp
-from app.models import db
-from datetime import datetime, timedelta
-import json
+from app.models import db, normalize_share_code
 
-def init_db_if_needed():
-    """Initialize database tables if they don't exist"""
-    try:
-        # Try to create tables if they don't exist
-        db.create_all()
-        return True
-    except Exception as e:
-        current_app.logger.error(f"Database initialization failed: {e}")
-        return False
 
 @main_bp.route('/')
 def index():
-    """Main calendar page"""
-    # Try to initialize database on first request
-    init_db_if_needed()
-    return render_template('index.html')
+    enable_demo = bool(current_app.config.get('ENABLE_DEMO_MODE', False))
+    return render_template('index.html', enable_demo=enable_demo)
 
-@main_bp.route('/calendar')
-def calendar():
-    """Calendar view page"""
-    # Try to initialize database on first request
-    init_db_if_needed()
-    return render_template('calendar.html')
+
+@main_bp.route('/join/<share_code>')
+@main_bp.route('/calendar/<share_code>')
+def shared_invite_redirect(share_code: str):
+    clean = normalize_share_code(share_code)
+    if clean:
+        return redirect(f'/?join={clean}')
+    return redirect('/')
+
+
+@main_bp.route('/favicon.ico')
+def favicon():
+    icons_dir = os.path.join(current_app.static_folder, 'icons')
+    return send_from_directory(icons_dir, 'favicon-32x32.png', mimetype='image/png')
+
+
+@main_bp.route('/sw.js')
+def service_worker():
+    response = send_from_directory(current_app.static_folder, 'sw.js', mimetype='application/javascript')
+    response.headers['Service-Worker-Allowed'] = '/'
+    response.headers['Cache-Control'] = 'no-cache, no-store, must-revalidate'
+    return response
+
 
 @main_bp.route('/manifest.json')
 def manifest():
-    """PWA manifest file"""
-    return jsonify({
-        "name": "Calindar",
-        "short_name": "Calindar",
-        "description": "A modern calendar application",
-        "start_url": "/",
-        "display": "standalone",
-        "theme_color": "#4f46e5",
-        "background_color": "#ffffff",
-        "icons": [
+    response = jsonify({
+        'id': '/',
+        'name': 'Calindar — Shared Partner Calendar',
+        'short_name': 'Calindar',
+        'description': 'A lightweight reminder and shared calendar app designed for partners.',
+        'start_url': '/?source=pwa',
+        'scope': '/',
+        'display': 'standalone',
+        'display_override': ['standalone', 'minimal-ui'],
+        'orientation': 'any',
+        'background_color': '#FAF7F2',
+        'theme_color': '#C86D51',
+        'categories': ['productivity', 'lifestyle'],
+        'icons': [
             {
-                "src": "/static/icons/icon-192x192.png",
-                "sizes": "192x192",
-                "type": "image/png"
+                'src': '/static/icons/icon-192x192.png',
+                'sizes': '192x192',
+                'type': 'image/png',
+                'purpose': 'any',
             },
             {
-                "src": "/static/icons/icon-512x512.png",
-                "sizes": "512x512",
-                "type": "image/png"
-            }
-        ]
+                'src': '/static/icons/icon-512x512.png',
+                'sizes': '512x512',
+                'type': 'image/png',
+                'purpose': 'any',
+            },
+            {
+                'src': '/static/icons/icon-maskable-192x192.png',
+                'sizes': '192x192',
+                'type': 'image/png',
+                'purpose': 'maskable',
+            },
+            {
+                'src': '/static/icons/icon-maskable-512x512.png',
+                'sizes': '512x512',
+                'type': 'image/png',
+                'purpose': 'maskable',
+            },
+        ],
+        'shortcuts': [
+            {
+                'name': 'New Event',
+                'short_name': 'New Event',
+                'description': 'Schedule a shared plan or date',
+                'url': '/?action=new-event',
+                'icons': [{'src': '/static/icons/icon-192x192.png', 'sizes': '192x192', 'type': 'image/png'}],
+            },
+            {
+                'name': 'Shared Reminders',
+                'short_name': 'Reminders',
+                'description': 'Open your synced partner checklist',
+                'url': '/?action=reminders',
+                'icons': [{'src': '/static/icons/icon-192x192.png', 'sizes': '192x192', 'type': 'image/png'}],
+            },
+        ],
     })
+    response.headers['Content-Type'] = 'application/manifest+json; charset=utf-8'
+    return response
+
 
 @main_bp.route('/health')
 def health_check():
-    """Health check endpoint"""
-    db_status = "unknown"
     try:
-        # Test database connection
         db.session.execute(db.text('SELECT 1'))
-        db_status = "connected"
-    except Exception as e:
-        db_status = f"disconnected: {str(e)[:100]}"
-    
+        db_status = 'connected'
+        code = 200
+    except Exception as exc:
+        db_status = f'error: {str(exc)[:100]}'
+        code = 500
     return jsonify({
-        "status": "healthy",
-        "database": db_status,
-        "timestamp": datetime.utcnow().isoformat(),
-        "version": "1.0.0",
-        "message": "Application is running, database may be initializing"
-    })
-
-@main_bp.route('/ping')
-def ping():
-    """Simple ping endpoint that doesn't require database"""
-    return jsonify({
-        "status": "ok",
-        "message": "Application is running",
-        "timestamp": datetime.utcnow().isoformat()
-    })
-
-@main_bp.route('/init-db')
-def init_database():
-    """Initialize database tables - for production deployment"""
-    try:
-        db.create_all()
-        return jsonify({
-            "status": "success",
-            "message": "Database tables created successfully",
-            "timestamp": datetime.utcnow().isoformat()
-        })
-    except Exception as e:
-        return jsonify({
-            "status": "error",
-            "message": str(e),
-            "timestamp": datetime.utcnow().isoformat()
-        }), 500
+        'status': 'healthy' if code == 200 else 'degraded',
+        'database': db_status,
+        'timestamp': datetime.now(timezone.utc).isoformat(),
+        'version': '2.1.0',
+    }), code
