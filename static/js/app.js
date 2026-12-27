@@ -3716,6 +3716,58 @@
             }
         }
 
+        async maybeOptimizeScheduleImageForUpload(file) {
+            if (!file || !file.type || !file.type.startsWith('image/') || file.size <= 3_200_000) {
+                return file;
+            }
+            return new Promise((resolve) => {
+                const url = URL.createObjectURL(file);
+                const img = new Image();
+                img.onload = () => {
+                    URL.revokeObjectURL(url);
+                    try {
+                        const maxDim = 3200;
+                        let { naturalWidth: w, naturalHeight: h } = img;
+                        if (!w || !h) {
+                            resolve(file);
+                            return;
+                        }
+                        if (Math.max(w, h) > maxDim) {
+                            const scale = maxDim / Math.max(w, h);
+                            w = Math.max(1, Math.round(w * scale));
+                            h = Math.max(1, Math.round(h * scale));
+                        }
+                        const canvas = document.createElement('canvas');
+                        canvas.width = w;
+                        canvas.height = h;
+                        const ctx = canvas.getContext('2d');
+                        if (!ctx) {
+                            resolve(file);
+                            return;
+                        }
+                        ctx.fillStyle = '#FFFFFF';
+                        ctx.fillRect(0, 0, w, h);
+                        ctx.drawImage(img, 0, 0, w, h);
+                        canvas.toBlob((blob) => {
+                            if (blob && blob.size > 0 && blob.size < file.size) {
+                                const stem = (file.name || 'schedule').replace(/\.[^.]+$/, '');
+                                resolve(new File([blob], `${stem}.jpg`, { type: 'image/jpeg' }));
+                            } else {
+                                resolve(file);
+                            }
+                        }, 'image/jpeg', 0.92);
+                    } catch {
+                        resolve(file);
+                    }
+                };
+                img.onerror = () => {
+                    URL.revokeObjectURL(url);
+                    resolve(file);
+                };
+                img.src = url;
+            });
+        }
+
         async handleScheduleFileSelected(file) {
             if (!file) return;
             this.setImportError('');
@@ -3727,8 +3779,9 @@
                 `Uploading ${file.name}`
             );
 
+            const uploadFile = await this.maybeOptimizeScheduleImageForUpload(file);
             const formData = new FormData();
-            formData.append('file', file);
+            formData.append('file', uploadFile);
             formData.append('tz_offset_minutes', String(new Date().getTimezoneOffset()));
             const targetCal = document.getElementById('importTargetCalSelect')?.value;
             if (targetCal) {
@@ -4156,10 +4209,41 @@
 
         getEffectiveEntryTiming(entry) {
             const ov = this.importEntryTimeOverrides[entry.entry_key];
-            if (!entry.is_work_shift || entry.all_day || !ov) {
+            const isWork = (ov && typeof ov.is_work_shift === 'boolean')
+                ? ov.is_work_shift
+                : Boolean(entry.is_work_shift);
+            const code = (ov && ov.code) ? ov.code : (entry.code || 'OFF');
+            const label = (ov && ov.label) ? ov.label : (entry.label || code);
+
+            if (!isWork) {
+                const startDt = parseLocalISO(`${entry.iso_date}T00:00:00`);
+                const endDt = parseLocalISO(`${entry.iso_date}T23:59:59`);
+                return {
+                    isWork: false,
+                    allDay: true,
+                    code,
+                    label,
+                    start24: '',
+                    end24: '',
+                    startDt,
+                    endDt,
+                    endsNextDay: false,
+                    status: 'off_duty',
+                    importable: false,
+                };
+            }
+
+            const hasTimedOverride = Boolean(ov && ov.start_time_24h && ov.end_time_24h);
+            const allDay = hasTimedOverride ? false : Boolean(entry.all_day);
+
+            if (allDay || !hasTimedOverride) {
                 const startDt = parseLocalISO(entry.start_time);
                 const endDt = parseLocalISO(entry.end_time);
                 return {
+                    isWork: true,
+                    allDay,
+                    code,
+                    label,
                     start24: entry.start_time_24h || (startDt ? toTimeInputValue(startDt) : '09:00'),
                     end24: entry.end_time_24h || (endDt ? toTimeInputValue(endDt) : '17:00'),
                     startDt,
@@ -4180,6 +4264,10 @@
             }
             const isPast = startDt ? (startDt.getTime() < Date.now() - 5000) : true;
             return {
+                isWork: true,
+                allDay: false,
+                code,
+                label,
                 start24,
                 end24,
                 startDt,
@@ -4198,21 +4286,23 @@
             resultBox.hidden = false;
             const todayIso = toDateInputValue(new Date());
             const rawEntries = data.entries || [];
+            const docLegend = Array.isArray(this.activeImportDoc?.legend) ? this.activeImportDoc.legend : [];
 
             let upcomingCount = 0;
             let pastCount = 0;
             let offCount = 0;
+            let workTotal = 0;
             for (const e of rawEntries) {
-                if (!e.is_work_shift) {
+                const eff = this.getEffectiveEntryTiming(e);
+                if (!eff.isWork) {
                     offCount += 1;
                 } else {
-                    const eff = this.getEffectiveEntryTiming(e);
+                    workTotal += 1;
                     if (eff.status === 'upcoming') upcomingCount += 1;
                     else pastCount += 1;
                 }
             }
 
-            const sum = data.summary || {};
             const pills = [];
             pills.push(
                 `<span class="import-stat-pill upcoming"><i class="fa-solid fa-circle-check"></i> ${upcomingCount} Upcoming Work Shifts</span>`
@@ -4225,7 +4315,7 @@
             }
             if (data.row_total_printed) {
                 pills.push(
-                    `<span class="import-stat-pill verified">Sheet Total: ${escapeHtml(data.row_total_printed)} (${sum.work_shifts_total || 0} shifts)</span>`
+                    `<span class="import-stat-pill verified">Sheet Total: ${escapeHtml(data.row_total_printed)} (${workTotal} shifts)</span>`
                 );
             }
             document.getElementById('importSummaryPills').innerHTML = pills.join('');
@@ -4249,7 +4339,9 @@
                         : entry.iso_date;
 
                     const isUpcoming = eff.importable && eff.status === 'upcoming';
-                    const canEditRowTime = Boolean(entry.is_work_shift && !entry.all_day && entry.iso_date >= todayIso);
+                    const isFutureOrToday = entry.iso_date >= todayIso;
+                    const canEditRowTime = Boolean(eff.isWork && !eff.allDay && isFutureOrToday);
+                    const canSwitchCode = Boolean(isFutureOrToday && docLegend.length > 0);
                     const isChecked = isUpcoming && this.selectedImportEntryKeys.has(entry.entry_key);
 
                     let badgeHtml = '<span class="import-entry-badge" data-row-badge>Upcoming</span>';
@@ -4257,6 +4349,34 @@
                         badgeHtml = '<span class="import-entry-badge past" data-row-badge>Past · Skipped</span>';
                     } else if (eff.status === 'off_duty') {
                         badgeHtml = '<span class="import-entry-badge off" data-row-badge>Off · Skipped</span>';
+                    }
+
+                    let codeHtml = `<span class="import-entry-code">${escapeHtml(eff.code || '•')}</span>`;
+                    if (canSwitchCode) {
+                        const currNorm = (eff.code || '').trim().toUpperCase();
+                        const hasCurrInLegend = docLegend.some(l => (l.code || '').trim().toUpperCase() === currNorm);
+                        const opts = [];
+                        if (!hasCurrInLegend && eff.code) {
+                            opts.push(`<option value="${escapeHtml(eff.code)}" selected>${escapeHtml(eff.code)}</option>`);
+                        }
+                        for (const leg of docLegend) {
+                            const lCode = (leg.code || '').trim();
+                            if (!lCode) continue;
+                            const sel = lCode.toUpperCase() === currNorm ? 'selected' : '';
+                            opts.push(`<option value="${escapeHtml(lCode)}" ${sel}>${escapeHtml(lCode)}</option>`);
+                        }
+                        if (!docLegend.some(l => !l.is_work_shift)) {
+                            const offSel = (!eff.isWork && !hasCurrInLegend) ? 'selected' : '';
+                            opts.push(`<option value="OFF" ${offSel}>OFF</option>`);
+                        }
+                        codeHtml = `
+                            <select
+                                class="import-entry-code-select"
+                                data-entry-code-key="${escapeHtml(entry.entry_key)}"
+                                aria-label="Shift code on ${escapeHtml(dateLabel)}"
+                                title="Click to change shift code on ${escapeHtml(dateLabel)}"
+                            >${opts.join('')}</select>
+                        `;
                     }
 
                     let timeHtml = '';
@@ -4285,8 +4405,8 @@
                         `;
                     } else {
                         let timeSpan = 'Off Duty / Leave';
-                        if (entry.is_work_shift) {
-                            if (entry.all_day) {
+                        if (eff.isWork) {
+                            if (eff.allDay) {
                                 timeSpan = 'All day work shift';
                             } else if (startDt && endDt) {
                                 timeSpan = eff.endsNextDay
@@ -4311,9 +4431,9 @@
                                 ${isUpcoming ? '' : 'disabled'}
                             >
                             <span class="import-entry-date">${escapeHtml(dateLabel)}</span>
-                            <span class="import-entry-code">${escapeHtml(entry.code || '•')}</span>
+                            ${codeHtml}
                             <span class="import-entry-main">
-                                <span class="import-entry-title">${escapeHtml(entry.label)}</span>
+                                <span class="import-entry-title">${escapeHtml(eff.label)}</span>
                                 ${timeHtml}
                             </span>
                             ${badgeHtml}
@@ -4331,6 +4451,42 @@
                     });
                 });
 
+                listEl.querySelectorAll('.import-entry-code-select').forEach(sel => {
+                    sel.addEventListener('change', () => {
+                        const key = sel.dataset.entryCodeKey;
+                        const newCode = sel.value;
+                        const leg = docLegend.find(l => (l.code || '').trim().toUpperCase() === newCode.trim().toUpperCase());
+                        if (!leg || !leg.is_work_shift) {
+                            this.importEntryTimeOverrides[key] = {
+                                code: leg ? leg.code : 'OFF',
+                                label: leg ? leg.label : 'OFF DUTY',
+                                is_work_shift: false,
+                            };
+                            this.selectedImportEntryKeys.delete(key);
+                        } else {
+                            let cleanTitle = leg.label || leg.code;
+                            if (leg.code && leg.code.length <= 6 && !cleanTitle.toUpperCase().includes(`(${leg.code.toUpperCase()})`)) {
+                                cleanTitle = cleanTitle.toUpperCase() === leg.code.toUpperCase()
+                                    ? `Shift ${leg.code}`
+                                    : `${cleanTitle} (${leg.code})`;
+                            }
+                            this.importEntryTimeOverrides[key] = {
+                                code: leg.code,
+                                label: cleanTitle,
+                                is_work_shift: true,
+                                start_time_24h: leg.start_time_24h || '07:00',
+                                end_time_24h: leg.end_time_24h || '15:00',
+                            };
+                            const targetEntry = (this.activePersonExtraction?.entries || []).find(e => e.entry_key === key);
+                            if (targetEntry && this.getEffectiveEntryTiming(targetEntry).status === 'upcoming') {
+                                this.selectedImportEntryKeys.add(key);
+                            }
+                        }
+                        this.setImportError('');
+                        this.renderImportedPersonSchedule();
+                    });
+                });
+
                 listEl.querySelectorAll('.entry-time-input').forEach(inp => {
                     inp.addEventListener('change', () => {
                         const key = inp.dataset.entryKey;
@@ -4344,7 +4500,10 @@
                             return;
                         }
                         this.setImportError('');
+                        const prev = this.importEntryTimeOverrides[key] || {};
                         this.importEntryTimeOverrides[key] = {
+                            ...prev,
+                            is_work_shift: true,
                             start_time_24h: sVal,
                             end_time_24h: eVal,
                         };

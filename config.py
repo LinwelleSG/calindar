@@ -192,7 +192,7 @@ class Config:
         os.environ.get('GEMINI_API_KEY', '').strip()
         or os.environ.get('GOOGLE_API_KEY', '').strip()
     )
-    GEMINI_MODEL = os.environ.get('GEMINI_MODEL', 'gemini-3.5-flash-lite').strip() or 'gemini-3.5-flash-lite'
+    GEMINI_MODEL = os.environ.get('GEMINI_MODEL', 'gemini-3-flash-preview').strip() or 'gemini-3-flash-preview'
 
     SESSION_COOKIE_NAME = 'calindar_session'
     SESSION_COOKIE_HTTPONLY = True

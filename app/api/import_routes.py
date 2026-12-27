@@ -130,11 +130,20 @@ def upload_schedule_document():
         )
         file_hash = hashlib.sha256(norm_bytes).hexdigest()
 
-        # Check SHA-256 cache before checking daily AI scan quota (cached duplicate files cost 0 AI calls!)
-        cached_source = (
+        # Check SHA-256 cache before checking daily AI scan quota (only reuse upgraded verified analyses)
+        recent_matches = (
             ScheduleDocument.query.filter_by(file_sha256=file_hash, analysis_status='analyzed')
             .order_by(ScheduleDocument.updated_at.desc())
-            .first()
+            .limit(5)
+            .all()
+        )
+        cached_source = next(
+            (
+                cand for cand in recent_matches
+                if 'table_bbox' in cand.get_analysis_data()
+                or current_app.config.get('AI_ANALYZER_ADAPTER') is not None
+            ),
+            None,
         )
         if cached_source is None:
             quota_err = _check_user_daily_ai_quota(user.id)
@@ -396,18 +405,28 @@ def commit_imported_person_schedule(doc_id: int):
     now_utc = utcnow_naive()
 
     for entry in extracted['entries']:
+        entry_key = entry['entry_key']
+        override = entry_overrides.get(entry_key)
+        ov_dict = override if isinstance(override, dict) else None
+
+        effective_is_work = (
+            bool(ov_dict['is_work_shift'])
+            if (ov_dict is not None and 'is_work_shift' in ov_dict)
+            else bool(entry.get('is_work_shift'))
+        )
         # Rule 1: NEVER import Off-Duty / Leave entries
-        if not entry.get('is_work_shift'):
+        if not effective_is_work:
             skipped_off_duty += 1
             continue
 
-        entry_key = entry['entry_key']
-        override = entry_overrides.get(entry_key)
-        all_day = bool(entry.get('all_day', False))
+        has_custom_times = bool(
+            ov_dict and ov_dict.get('start_time_24h') and ov_dict.get('end_time_24h')
+        )
+        all_day = False if has_custom_times else bool(entry.get('all_day', False))
 
-        if isinstance(override, dict) and not all_day:
-            ov_start = parse_hhmm(str(override.get('start_time_24h') or ''))
-            ov_end = parse_hhmm(str(override.get('end_time_24h') or ''))
+        if has_custom_times and not all_day:
+            ov_start = parse_hhmm(str(ov_dict.get('start_time_24h') or ''))
+            ov_end = parse_hhmm(str(ov_dict.get('end_time_24h') or ''))
             if not ov_start or not ov_end:
                 return jsonify({'error': f'Invalid custom shift time on {entry.get("iso_date")}'}), 400
             if ov_start == ov_end:
@@ -458,7 +477,11 @@ def commit_imported_person_schedule(doc_id: int):
             skipped_past += 1
             continue
 
-        base_label = entry['label']
+        base_label = (
+            str(ov_dict.get('label') or '').strip()
+            if (ov_dict and ov_dict.get('label'))
+            else entry['label']
+        )
         if include_name and short_name and canonical_name.lower() != 'my schedule':
             title = f'{short_name} · {base_label}'[:200]
         else:

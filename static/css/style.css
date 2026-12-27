@@ -2789,7 +2789,8 @@ button:disabled {
     color: var(--text-main);
 }
 
-.import-entry-code {
+.import-entry-code,
+.import-entry-code-select {
     min-width: 32px;
     text-align: center;
     font-family: var(--font-mono);
@@ -2802,9 +2803,22 @@ button:disabled {
     flex-shrink: 0;
 }
 
-.import-entry-row.skipped .import-entry-code {
+.import-entry-code-select {
+    border: 1px solid rgba(200, 109, 81, 0.32);
+    cursor: pointer;
+    padding-right: 0.3rem;
+}
+
+.import-entry-code-select:focus {
+    outline: none;
+    border-color: var(--accent);
+}
+
+.import-entry-row.skipped .import-entry-code,
+.import-entry-row.skipped .import-entry-code-select {
     background: var(--bg-surface);
     color: var(--text-muted);
+    border-color: var(--border-strong);
 }
 
 .import-entry-main {

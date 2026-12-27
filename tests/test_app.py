@@ -1200,6 +1200,159 @@ class CalindarTestCase(unittest.TestCase):
         self.assertEqual(events[2]['start_time'], f'{d3}T23:00:00')
         self.assertEqual(events[2]['end_time'], f'{d4}T08:00:00')
 
+    def test_2d_matrix_checksum_self_healing_and_legacy_doc_upgrade(self):
+        """Verify legacy stored schedules auto-upgrade to table_bbox + 2D matrix and self-heal row/column checksum mismatches."""
+        import io
+        from unittest.mock import patch
+        from PIL import Image
+        from app.models import ScheduleDocument
+        from app.schedule_import_service import _check_codes_match_printed_total
+
+        legend_by_code = {
+            'E': {'code': 'E', 'label': 'EARLY MORNING', 'is_work_shift': True, 'start_time_24h': '07:00', 'end_time_24h': '15:00', 'ends_next_day': False},
+            'L': {'code': 'L', 'label': 'LATE AFTERNOON', 'is_work_shift': True, 'start_time_24h': '15:00', 'end_time_24h': '23:00', 'ends_next_day': False},
+            'X': {'code': 'X', 'label': 'OFF DUTY', 'is_work_shift': False, 'start_time_24h': '', 'end_time_24h': '', 'ends_next_day': False},
+        }
+        exact_10 = ['X', 'E', 'E', 'L', 'L', 'X', 'E', 'E', 'E', 'E', 'X', 'X', 'L', 'L', 'X']
+        drifted_11 = ['X', 'E', 'E', 'L', 'L', 'X', 'E', 'E', 'E', 'E', 'X', 'L', 'X', 'E', 'L']
+        self.assertEqual(_check_codes_match_printed_total(exact_10, '80', legend_by_code)[0], True)
+        ok_drift, reason_drift = _check_codes_match_printed_total(drifted_11, '80', legend_by_code)
+        self.assertFalse(ok_drift)
+        self.assertIn('88 hours', reason_drift)
+
+        self._register(self.maya, 'maya', 'pass1234', 'Maya Lin')
+        cal_id = self.maya.post('/api/calendars', json={'name': 'Ward Schedule', 'emoji': '🏥'}).get_json()['id']
+
+        tz_off = -480
+        base_d = (utcnow_naive() - timedelta(minutes=tz_off) + timedelta(days=5)).date()
+        cols = [
+            {'col_index': i + 1, 'header': str(i + 1), 'iso_date': (base_d + timedelta(days=i)).isoformat()}
+            for i in range(4)
+        ]
+        legend_list = list(legend_by_code.values())
+        people_list = [
+            {'name': 'Dela Cruz, Gilbette Marie', 'group': 'NURSES', 'row_order': 1},
+            {'name': 'Ticar, Erielle Nazie', 'group': 'NURSES', 'row_order': 2},
+        ]
+
+        # Seed a pre-upgrade legacy ScheduleDocument (missing table_bbox & verified_matrix, with drifted cached row)
+        self.app.config['AI_ANALYZER_ADAPTER'] = None
+        img_buf = io.BytesIO()
+        Image.new('RGB', (900, 650), color=(252, 252, 252)).save(img_buf, format='JPEG')
+
+        mock_responses = [
+            # 1. Stage 1 Overview on initial upload
+            {
+                'is_schedule_document': True,
+                'has_explicit_legend': True,
+                'schedule_format': 'roster_matrix',
+                'document_title': 'NURSING STAFF SCHEDULE (DIALMED)',
+                'organization_unit': 'MEDICINE WARD',
+                'period_label': 'JANUARY 12-15',
+                'table_bbox': [180, 45, 640, 955],
+                'columns': cols,
+                'legend': legend_list,
+                'people': people_list,
+            },
+            # 2. Stage 1 Auto-Upgrade Overview when legacy doc lacked table_bbox
+            {
+                'is_schedule_document': True,
+                'has_explicit_legend': True,
+                'schedule_format': 'roster_matrix',
+                'document_title': 'NURSING STAFF SCHEDULE (DIALMED)',
+                'organization_unit': 'MEDICINE WARD',
+                'period_label': 'JANUARY 12-15',
+                'table_bbox': [180, 45, 640, 955],
+                'columns': cols,
+                'legend': legend_list,
+                'people': people_list,
+            },
+            # 3. Stage 2 Pass 1 with deliberate right-edge row drift (Ticar has 3 shifts = 24h vs printed Total "16")
+            {
+                'codes': ['1:L', '2:X', '3:E', '4:L'],
+                'total': '16',
+            },
+            # 4. Stage 2B Self-Healing Mathematical Audit Pass (fixes Ticar to ['X', 'L', 'L', 'X'] = 2 shifts = 16h!)
+            {
+                'codes': ['1:X', '2:L', '3:L', '4:X'],
+                'total': '16',
+            },
+        ]
+
+        with patch('app.schedule_import_service._call_gemini_structured_json', side_effect=mock_responses) as mocked_ai:
+            up_res = self.maya.post(
+                '/api/imports/upload',
+                data={'file': (io.BytesIO(img_buf.getvalue()), 'jan_1_15.jpg'), 'calendar_id': str(cal_id)},
+                content_type='multipart/form-data',
+            )
+            self.assertEqual(up_res.status_code, 201)
+            doc_id = up_res.get_json()['document']['id']
+
+            # Simulate pre-upgrade live DB state by stripping table_bbox & verified_matrix
+            with self.app.app_context():
+                db_doc = db.session.get(ScheduleDocument, doc_id)
+                legacy_data = db_doc.get_analysis_data()
+                legacy_data.pop('table_bbox', None)
+                legacy_data.pop('verified_matrix', None)
+                legacy_data['person_schedules'] = {
+                    'Ticar, Erielle Nazie': {
+                        'person_name': 'Ticar, Erielle Nazie',
+                        'row_total_printed': '16',
+                        'verification_note': 'legacy unverified',
+                        'entries': [
+                            {'iso_date': cols[0]['iso_date'], 'column_header': '1', 'code': 'L', 'label': 'LATE AFTERNOON', 'is_work_shift': True, 'all_day': False, 'start_time_24h': '15:00', 'end_time_24h': '23:00', 'ends_next_day': False, 'notes': ''},
+                        ],
+                    }
+                }
+                db_doc.set_analysis_data(legacy_data)
+                db.session.commit()
+
+            ext_res = self.maya.post(
+                f'/api/imports/{doc_id}/extract-schedule',
+                json={'person_name': 'Ticar, Erielle Nazie', 'tz_offset_minutes': tz_off},
+            )
+            self.assertEqual(ext_res.status_code, 200)
+            self.assertEqual(mocked_ai.call_count, 4)
+            ext_json = ext_res.get_json()
+            self.assertEqual([e['code'] for e in ext_json['entries']], ['X', 'L', 'L', 'X'])
+            self.assertEqual(ext_json['summary']['work_shifts_total'], 2)
+            self.assertEqual(ext_json['summary']['off_duty_skipped_count'], 2)
+
+            # Verify inline shift-code overrides during commit (promote col 1 X -> E, demote col 3 L -> X)
+            e_entries = ext_json['entries']
+            commit_res = self.maya.post(
+                f'/api/imports/{doc_id}/commit',
+                json={
+                    'calendar_id': cal_id,
+                    'person_name': 'Ticar, Erielle Nazie',
+                    'include_name_in_title': True,
+                    'reminder_minutes': 30,
+                    'tz_offset_minutes': tz_off,
+                    'selected_entry_keys': [e_entries[0]['entry_key'], e_entries[1]['entry_key']],
+                    'entry_time_overrides': {
+                        e_entries[0]['entry_key']: {
+                            'code': 'E',
+                            'label': 'EARLY MORNING (E)',
+                            'is_work_shift': True,
+                            'start_time_24h': '07:00',
+                            'end_time_24h': '15:00',
+                        },
+                        e_entries[2]['entry_key']: {
+                            'code': 'X',
+                            'label': 'OFF DUTY',
+                            'is_work_shift': False,
+                        },
+                    },
+                },
+            )
+            self.assertEqual(commit_res.status_code, 201)
+            created_evs = self.maya.get(f'/api/calendars/{cal_id}/events').get_json()
+            self.assertEqual(len(created_evs), 2)
+            self.assertEqual(created_evs[0]['title'], 'Erielle · EARLY MORNING (E)')
+            self.assertEqual(created_evs[0]['start_time'], f'{cols[0]["iso_date"]}T07:00:00')
+            self.assertEqual(created_evs[1]['title'], 'Erielle · LATE AFTERNOON (L)')
+            self.assertEqual(created_evs[1]['start_time'], f'{cols[1]["iso_date"]}T15:00:00')
+
 
 if __name__ == '__main__':
     unittest.main()
