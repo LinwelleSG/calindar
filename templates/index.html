@@ -883,10 +883,10 @@
             <div class="modal-head">
                 <div class="import-modal-title-wrap">
                     <h3 id="importModalTitle">Import Schedule with AI</h3>
-                    <button type="button" id="toggleAiKeyConfigBtn" class="ai-engine-pill" title="Configure Google Gemini API Key">
-                        <i class="fa-solid fa-sparkles"></i>
-                        <span id="aiEngineStatusText">Gemini AI</span>
-                    </button>
+                    <span class="ai-engine-pill">
+                        <i class="fa-solid fa-wand-magic-sparkles"></i>
+                        <span>Smart Schedule Scanner</span>
+                    </span>
                 </div>
                 <button type="button" class="icon-btn modal-close-btn" data-close="importScheduleModal">
                     <i class="fa-solid fa-xmark"></i>
@@ -894,22 +894,6 @@
             </div>
 
             <div class="modal-body import-modal-body">
-                <!-- One-time / Optional Gemini API Key Setup Card -->
-                <div id="importAiKeyBox" class="import-ai-key-box" hidden>
-                    <div class="import-ai-key-head">
-                        <div>
-                            <strong><i class="fa-solid fa-key"></i> Connect Google Gemini AI</strong>
-                            <p>Paste an API key from <a href="https://aistudio.google.com/apikey" target="_blank" rel="noopener noreferrer">Google AI Studio</a> (or set <code>GEMINI_API_KEY</code> in <code>.env</code>) to analyze schedule photos &amp; PDFs.</p>
-                        </div>
-                    </div>
-                    <div class="import-ai-key-row">
-                        <input type="password" id="importGeminiKeyInput" placeholder="Paste Gemini API key (e.g. AIzaSy...)" autocomplete="off" spellcheck="false">
-                        <button type="button" id="saveGeminiKeyBtn" class="btn btn-primary btn-sm">
-                            <i class="fa-solid fa-check"></i> Save Key
-                        </button>
-                    </div>
-                </div>
-
                 <!-- Saved / Stored Schedule Documents Bar -->
                 <div id="storedImportsBar" class="stored-imports-bar" hidden>
                     <div class="stored-imports-left">
@@ -978,7 +962,22 @@
                             </div>
                             <p id="importDocUnitText" class="import-unit-text" hidden></p>
                             <div id="importLegendWrap" class="import-legend-wrap" hidden>
-                                <span class="space-label">Detected Shift Legend</span>
+                                <div class="import-legend-head">
+                                    <span class="space-label">Detected Shift Times</span>
+                                    <span id="importNoLegendBadge" class="import-estimated-pill" hidden>
+                                        <i class="fa-solid fa-pen-to-square"></i> AI Estimated · Editable
+                                    </span>
+                                </div>
+                                <p id="importLegendHintText" class="import-legend-hint">
+                                    Edit any shift start/end times below to update all matching days automatically.
+                                </p>
+                                <div id="importLegendWorkList" class="import-legend-work-list"></div>
+                                <div id="importLegendActions" class="import-legend-actions" hidden>
+                                    <button type="button" id="saveLegendTimesBtn" class="btn btn-primary btn-sm btn-block">
+                                        <i class="fa-solid fa-check"></i>
+                                        <span>Apply Updated Shift Times</span>
+                                    </button>
+                                </div>
                                 <div id="importLegendList" class="import-legend-list"></div>
                             </div>
                         </div>

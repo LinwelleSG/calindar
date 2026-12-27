@@ -248,11 +248,12 @@
             this.deferredInstallPrompt = null;
             this.pendingShortcutAction = null;
 
-            this.importAiStatus = { configured: false, key_hint: '', model: 'gemini-3.5-flash-lite' };
             this.storedImportDocs = [];
             this.activeImportDoc = null;
             this.activePersonExtraction = null;
             this.selectedImportEntryKeys = new Set();
+            this.importEntryTimeOverrides = {};
+            this.legendEditsDirty = false;
 
             this.pendingLocks = new Set();
             this._tempIdCounter = -1;
@@ -1214,6 +1215,8 @@
             this.activeImportDoc = null;
             this.activePersonExtraction = null;
             this.selectedImportEntryKeys.clear();
+            this.importEntryTimeOverrides = {};
+            this.legendEditsDirty = false;
             this.closeMobileDrawers();
             this.showAuthView();
             this.toast('Signed out', 'info');
@@ -3615,14 +3618,8 @@
 
             try {
                 const res = await this.api('/api/imports');
-                this.importAiStatus = res.ai || this.importAiStatus;
                 this.storedImportDocs = res.documents || [];
-                this.renderImportAiBadge();
                 this.renderStoredImportsBar();
-
-                if (!this.importAiStatus.configured) {
-                    document.getElementById('importAiKeyBox').hidden = false;
-                }
 
                 if (this.activeImportDoc) {
                     const stillExists = this.storedImportDocs.some(d => d.id === this.activeImportDoc.id);
@@ -3647,21 +3644,6 @@
                 sel.value = String(this.activeCalendarId);
             } else if (this.calendars[0]) {
                 sel.value = String(this.calendars[0].id);
-            }
-        }
-
-        renderImportAiBadge() {
-            const btn = document.getElementById('toggleAiKeyConfigBtn');
-            const txt = document.getElementById('aiEngineStatusText');
-            if (!btn || !txt) return;
-
-            if (this.importAiStatus?.configured) {
-                btn.classList.remove('needs-key');
-                const hint = this.importAiStatus.key_hint ? ` · ${this.importAiStatus.key_hint}` : '';
-                txt.textContent = `Gemini Ready${hint}`;
-            } else {
-                btn.classList.add('needs-key');
-                txt.textContent = 'Connect Gemini Key';
             }
         }
 
@@ -3695,6 +3677,8 @@
             this.activeImportDoc = null;
             this.activePersonExtraction = null;
             this.selectedImportEntryKeys.clear();
+            this.importEntryTimeOverrides = {};
+            this.legendEditsDirty = false;
             document.getElementById('importDropzoneWrap').hidden = false;
             document.getElementById('importDropzoneIdle').hidden = false;
             document.getElementById('importDropzoneBusy').hidden = true;
@@ -3732,37 +3716,6 @@
             }
         }
 
-        async handleSaveGeminiKey() {
-            const input = document.getElementById('importGeminiKeyInput');
-            const btn = document.getElementById('saveGeminiKeyBtn');
-            const rawKey = (input?.value || '').trim();
-            if (!rawKey) {
-                this.setImportError('Please paste your Google Gemini API key first');
-                return;
-            }
-            this.setImportError('');
-            if (btn) btn.disabled = true;
-            try {
-                const res = await this.api('/api/imports/ai-config', {
-                    method: 'POST',
-                    body: { api_key: rawKey },
-                });
-                this.importAiStatus = res;
-                if (input) input.value = '';
-                document.getElementById('importAiKeyBox').hidden = true;
-                this.renderImportAiBadge();
-                this.toast('Google Gemini AI connected!', 'success');
-
-                if (this.activeImportDoc && this.activeImportDoc.analysis_status !== 'analyzed') {
-                    await this.reanalyzeActiveImportDoc();
-                }
-            } catch (err) {
-                this.setImportError(err.message);
-            } finally {
-                if (btn) btn.disabled = false;
-            }
-        }
-
         async handleScheduleFileSelected(file) {
             if (!file) return;
             this.setImportError('');
@@ -3770,7 +3723,7 @@
             document.getElementById('importAnalyzedWorkspace').hidden = true;
             this.setImportDropzoneBusy(
                 true,
-                'Storing schedule & scanning names with Gemini AI...',
+                'Storing schedule & scanning names with AI...',
                 `Uploading ${file.name}`
             );
 
@@ -3787,23 +3740,8 @@
                     method: 'POST',
                     body: formData,
                 });
-                if (res.ai) {
-                    this.importAiStatus = res.ai;
-                    this.renderImportAiBadge();
-                }
                 const doc = res.document;
                 this.upsertStoredImportDoc(doc);
-
-                if (res.needs_api_key) {
-                    this.activeImportDoc = doc;
-                    this.setImportDropzoneBusy(false);
-                    document.getElementById('importAiKeyBox').hidden = false;
-                    this.renderActiveImportDocument(doc);
-                    this.setImportError('Schedule file stored! Paste your free Google Gemini API key above and click Save Key to collect the names automatically.');
-                    document.getElementById('importGeminiKeyInput')?.focus();
-                    return;
-                }
-
                 this.renderActiveImportDocument(doc);
                 this.toast(`Found ${doc.people?.length || 0} name(s) on schedule`, 'success');
             } catch (err) {
@@ -3811,9 +3749,6 @@
                 if (err.payload?.document) {
                     this.upsertStoredImportDoc(err.payload.document);
                     this.renderActiveImportDocument(err.payload.document);
-                }
-                if (err.payload?.needs_api_key) {
-                    document.getElementById('importAiKeyBox').hidden = false;
                 }
                 this.setImportError(err.message);
             }
@@ -3842,10 +3777,6 @@
             this.setImportError('');
             try {
                 const res = await this.api(`/api/imports/${docId}`);
-                if (res.ai) {
-                    this.importAiStatus = res.ai;
-                    this.renderImportAiBadge();
-                }
                 this.renderActiveImportDocument(res.document);
             } catch (err) {
                 this.setImportError(err.message);
@@ -3871,9 +3802,6 @@
                 this.renderActiveImportDocument(res.document);
                 this.toast(`Detected ${res.document.people?.length || 0} name(s) on schedule`, 'success');
             } catch (err) {
-                if (err.payload?.needs_api_key) {
-                    document.getElementById('importAiKeyBox').hidden = false;
-                }
                 this.setImportError(err.message);
             } finally {
                 document.getElementById('importPersonLoading').hidden = true;
@@ -3906,6 +3834,8 @@
             this.activeImportDoc = doc;
             this.activePersonExtraction = null;
             this.selectedImportEntryKeys.clear();
+            this.importEntryTimeOverrides = {};
+            this.legendEditsDirty = false;
 
             document.getElementById('importDropzoneWrap').hidden = true;
             this.setImportDropzoneBusy(false);
@@ -3947,8 +3877,6 @@
                 unitEl.hidden = true;
             }
 
-            const legendWrap = document.getElementById('importLegendWrap');
-            const legendList = document.getElementById('importLegendList');
             const legend = Array.isArray(doc.legend) ? doc.legend : [];
             const metaCard = document.getElementById('importMetaCard');
             const hasRichMeta = Boolean(
@@ -3959,29 +3887,8 @@
                 (doc.document_title && doc.document_title !== doc.original_filename)
             );
             if (metaCard) metaCard.hidden = !hasRichMeta;
-            if (legend.length > 0) {
-                legendWrap.hidden = false;
-                legendList.innerHTML = legend.map(item => {
-                    const isWork = Boolean(item.is_work_shift);
-                    let hours = '';
-                    if (isWork && item.start_time_24h && item.end_time_24h) {
-                        const s = parseLocalISO(`2026-01-01T${item.start_time_24h}:00`);
-                        const e = parseLocalISO(`2026-01-01T${item.end_time_24h}:00`);
-                        hours = ` · ${formatReadableTime(s)}–${formatReadableTime(e)}${item.ends_next_day ? ' (+1d)' : ''}`;
-                    } else if (!isWork) {
-                        hours = ' · Skipped';
-                    }
-                    return `
-                        <span class="legend-chip ${isWork ? '' : 'off'}">
-                            <code>${escapeHtml(item.code)}</code>
-                            <span>${escapeHtml(item.label)}${escapeHtml(hours)}</span>
-                        </span>
-                    `;
-                }).join('');
-            } else {
-                legendWrap.hidden = true;
-                legendList.innerHTML = '';
-            }
+
+            this.renderEditableImportLegend(doc);
 
             const people = Array.isArray(doc.people) ? doc.people : [];
             const countBadge = document.getElementById('importNamesCountBadge');
@@ -3989,10 +3896,7 @@
 
             const personSel = document.getElementById('importPersonSelect');
             if (people.length === 0) {
-                const emptyPrompt = this.importAiStatus?.configured
-                    ? '— Click Re-scan on the left to detect names —'
-                    : '— Connect Gemini key above, then click Re-scan —';
-                personSel.innerHTML = `<option value="">${emptyPrompt}</option>`;
+                personSel.innerHTML = '<option value="">— Click Re-scan on the left to detect names —</option>';
                 personSel.disabled = true;
                 document.getElementById('rescanPersonBtn').hidden = true;
                 document.getElementById('importPersonLoading').hidden = true;
@@ -4041,6 +3945,170 @@
             }
         }
 
+        renderEditableImportLegend(doc) {
+            const legendWrap = document.getElementById('importLegendWrap');
+            const workList = document.getElementById('importLegendWorkList');
+            const offList = document.getElementById('importLegendList');
+            const noLegendBadge = document.getElementById('importNoLegendBadge');
+            const hintEl = document.getElementById('importLegendHintText');
+            const actionsWrap = document.getElementById('importLegendActions');
+            if (!legendWrap || !workList || !offList) return;
+
+            const legend = Array.isArray(doc?.legend) ? doc.legend : [];
+            if (legend.length === 0) {
+                legendWrap.hidden = true;
+                workList.innerHTML = '';
+                offList.innerHTML = '';
+                if (actionsWrap) actionsWrap.hidden = true;
+                return;
+            }
+
+            legendWrap.hidden = false;
+            const noExplicitLegend = doc.has_explicit_legend === false;
+            if (noLegendBadge) noLegendBadge.hidden = !noExplicitLegend;
+            if (hintEl) {
+                hintEl.classList.toggle('highlight', noExplicitLegend);
+                hintEl.textContent = noExplicitLegend
+                    ? 'No legend was printed on this schedule — AI estimated these shift hours. Edit any start/end times below!'
+                    : 'Adjust any shift start/end times below to update all matching days automatically.';
+            }
+
+            const workItems = legend.filter(item => Boolean(item.is_work_shift) && !item.all_day);
+            const otherItems = legend.filter(item => !item.is_work_shift || item.all_day);
+
+            workList.innerHTML = workItems.map(item => {
+                const sVal = item.start_time_24h || '09:00';
+                const eVal = item.end_time_24h || '17:00';
+                const isOvernight = Boolean(item.ends_next_day || (eVal && sVal && eVal < sVal));
+                return `
+                    <div class="legend-edit-row" data-legend-row="${escapeHtml(item.code)}">
+                        <div class="legend-edit-top">
+                            <span class="legend-edit-name">
+                                <code>${escapeHtml(item.code)}</code>
+                                <span>${escapeHtml(item.label)}</span>
+                            </span>
+                            <span class="overnight-mini-tag" data-overnight-tag="${escapeHtml(item.code)}" ${isOvernight ? '' : 'hidden'}>+1d Overnight</span>
+                        </div>
+                        <div class="legend-edit-times">
+                            <input
+                                type="time"
+                                class="legend-time-input"
+                                data-legend-code="${escapeHtml(item.code)}"
+                                data-role="start"
+                                value="${escapeHtml(sVal)}"
+                                aria-label="${escapeHtml(item.code)} shift start time"
+                            >
+                            <span class="legend-time-arrow">to</span>
+                            <input
+                                type="time"
+                                class="legend-time-input"
+                                data-legend-code="${escapeHtml(item.code)}"
+                                data-role="end"
+                                value="${escapeHtml(eVal)}"
+                                aria-label="${escapeHtml(item.code)} shift end time"
+                            >
+                        </div>
+                    </div>
+                `;
+            }).join('');
+
+            offList.innerHTML = otherItems.map(item => {
+                const suffix = item.is_work_shift ? ' · All day' : ' · Skipped';
+                return `
+                    <span class="legend-chip ${item.is_work_shift ? '' : 'off'}">
+                        <code>${escapeHtml(item.code)}</code>
+                        <span>${escapeHtml(item.label)}${escapeHtml(suffix)}</span>
+                    </span>
+                `;
+            }).join('');
+
+            this.legendEditsDirty = false;
+            if (actionsWrap) actionsWrap.hidden = true;
+
+            workList.querySelectorAll('.legend-time-input').forEach(inp => {
+                inp.addEventListener('input', () => {
+                    const code = inp.dataset.legendCode;
+                    const row = workList.querySelector(`[data-legend-row="${CSS.escape(code)}"]`);
+                    if (row) {
+                        const s = row.querySelector('[data-role="start"]')?.value || '';
+                        const e = row.querySelector('[data-role="end"]')?.value || '';
+                        const tag = row.querySelector('[data-overnight-tag]');
+                        if (tag) tag.hidden = !(s && e && e < s);
+                    }
+                    this.legendEditsDirty = true;
+                    if (actionsWrap) actionsWrap.hidden = false;
+                });
+            });
+        }
+
+        collectLegendFormUpdates() {
+            const workList = document.getElementById('importLegendWorkList');
+            if (!workList) return [];
+            const updates = [];
+            workList.querySelectorAll('[data-legend-row]').forEach(row => {
+                const code = row.dataset.legendRow;
+                const start_time_24h = row.querySelector('[data-role="start"]')?.value || '';
+                const end_time_24h = row.querySelector('[data-role="end"]')?.value || '';
+                if (code && start_time_24h && end_time_24h) {
+                    updates.push({ code, start_time_24h, end_time_24h });
+                }
+            });
+            return updates;
+        }
+
+        async handleSaveLegendTimes(silent = false) {
+            if (!this.activeImportDoc) return true;
+            const updates = this.collectLegendFormUpdates();
+            if (updates.length === 0) return true;
+
+            for (const u of updates) {
+                if (u.start_time_24h === u.end_time_24h) {
+                    this.setImportError(`Shift "${u.code}" start and end time cannot be identical`);
+                    return false;
+                }
+            }
+
+            const btn = document.getElementById('saveLegendTimesBtn');
+            const selectedPerson = document.getElementById('importPersonSelect')?.value || '';
+            this.setImportError('');
+
+            let ok = false;
+            await this.runLocked('save_legend_times', silent ? null : btn, 'Applying...', async () => {
+                try {
+                    const res = await this.api(`/api/imports/${this.activeImportDoc.id}/legend`, {
+                        method: 'PATCH',
+                        body: {
+                            legend: updates,
+                            person_name: selectedPerson,
+                            tz_offset_minutes: new Date().getTimezoneOffset(),
+                        },
+                    });
+                    this.activeImportDoc = res.document;
+                    this.upsertStoredImportDoc(res.document);
+                    this.renderEditableImportLegend(res.document);
+
+                    if (res.person_schedule) {
+                        this.activePersonExtraction = res.person_schedule;
+                        this.importEntryTimeOverrides = {};
+                        this.selectedImportEntryKeys = new Set(
+                            (res.person_schedule.entries || [])
+                                .filter(e => e.importable && e.status === 'upcoming')
+                                .map(e => e.entry_key)
+                        );
+                        this.renderImportedPersonSchedule();
+                    }
+                    if (!silent) {
+                        this.toast('Shift hours updated!', 'success');
+                    }
+                    ok = true;
+                } catch (err) {
+                    this.setImportError(err.message);
+                    ok = false;
+                }
+            });
+            return ok;
+        }
+
         async handleImportPersonChanged(forceRefresh = false) {
             const personName = document.getElementById('importPersonSelect')?.value || '';
             const rescanBtn = document.getElementById('rescanPersonBtn');
@@ -4071,6 +4139,7 @@
                     },
                 });
                 this.activePersonExtraction = res;
+                this.importEntryTimeOverrides = {};
                 this.selectedImportEntryKeys = new Set(
                     (res.entries || [])
                         .filter(e => e.importable && e.status === 'upcoming')
@@ -4085,22 +4154,74 @@
             }
         }
 
+        getEffectiveEntryTiming(entry) {
+            const ov = this.importEntryTimeOverrides[entry.entry_key];
+            if (!entry.is_work_shift || entry.all_day || !ov) {
+                const startDt = parseLocalISO(entry.start_time);
+                const endDt = parseLocalISO(entry.end_time);
+                return {
+                    start24: entry.start_time_24h || (startDt ? toTimeInputValue(startDt) : '09:00'),
+                    end24: entry.end_time_24h || (endDt ? toTimeInputValue(endDt) : '17:00'),
+                    startDt,
+                    endDt,
+                    endsNextDay: Boolean(entry.ends_next_day),
+                    status: entry.status,
+                    importable: Boolean(entry.importable),
+                };
+            }
+
+            const start24 = ov.start_time_24h;
+            const end24 = ov.end_time_24h;
+            const startDt = parseLocalISO(`${entry.iso_date}T${start24}:00`);
+            const endsNextDay = end24 < start24;
+            const endBase = parseLocalISO(`${entry.iso_date}T${end24}:00`);
+            if (endsNextDay && endBase) {
+                endBase.setDate(endBase.getDate() + 1);
+            }
+            const isPast = startDt ? (startDt.getTime() < Date.now() - 5000) : true;
+            return {
+                start24,
+                end24,
+                startDt,
+                endDt: endBase,
+                endsNextDay,
+                status: isPast ? 'past' : 'upcoming',
+                importable: !isPast,
+            };
+        }
+
         renderImportedPersonSchedule() {
             const data = this.activePersonExtraction;
             const resultBox = document.getElementById('importPersonResultBox');
             if (!data || !resultBox) return;
 
             resultBox.hidden = false;
+            const todayIso = toDateInputValue(new Date());
+            const rawEntries = data.entries || [];
+
+            let upcomingCount = 0;
+            let pastCount = 0;
+            let offCount = 0;
+            for (const e of rawEntries) {
+                if (!e.is_work_shift) {
+                    offCount += 1;
+                } else {
+                    const eff = this.getEffectiveEntryTiming(e);
+                    if (eff.status === 'upcoming') upcomingCount += 1;
+                    else pastCount += 1;
+                }
+            }
+
             const sum = data.summary || {};
             const pills = [];
             pills.push(
-                `<span class="import-stat-pill upcoming"><i class="fa-solid fa-circle-check"></i> ${sum.upcoming_importable_count || 0} Upcoming Work Shifts</span>`
+                `<span class="import-stat-pill upcoming"><i class="fa-solid fa-circle-check"></i> ${upcomingCount} Upcoming Work Shifts</span>`
             );
-            if (sum.past_skipped_count > 0) {
-                pills.push(`<span class="import-stat-pill">${sum.past_skipped_count} Past Skipped</span>`);
+            if (pastCount > 0) {
+                pills.push(`<span class="import-stat-pill">${pastCount} Past Skipped</span>`);
             }
-            if (sum.off_duty_skipped_count > 0) {
-                pills.push(`<span class="import-stat-pill">${sum.off_duty_skipped_count} Off-Duty Skipped</span>`);
+            if (offCount > 0) {
+                pills.push(`<span class="import-stat-pill">${offCount} Off-Duty Skipped</span>`);
             }
             if (data.row_total_printed) {
                 pills.push(
@@ -4110,48 +4231,82 @@
             document.getElementById('importSummaryPills').innerHTML = pills.join('');
 
             const hideSkipped = Boolean(document.getElementById('importHideSkippedCheck')?.checked);
-            const entries = (data.entries || []).filter(e => !hideSkipped || e.status === 'upcoming');
+            const entries = rawEntries.filter(e => {
+                if (!hideSkipped) return true;
+                return this.getEffectiveEntryTiming(e).status === 'upcoming';
+            });
             const listEl = document.getElementById('importEntriesList');
 
             if (entries.length === 0) {
                 listEl.innerHTML = `<div class="import-empty-step" style="border:none;">No upcoming active work shifts to show.</div>`;
             } else {
                 listEl.innerHTML = entries.map(entry => {
-                    const startDt = parseLocalISO(entry.start_time);
-                    const endDt = parseLocalISO(entry.end_time);
+                    const eff = this.getEffectiveEntryTiming(entry);
+                    const startDt = eff.startDt;
+                    const endDt = eff.endDt;
                     const dateLabel = startDt
                         ? `${SHORT_DAYS[startDt.getDay()]}, ${SHORT_MONTHS[startDt.getMonth()]} ${startDt.getDate()}`
                         : entry.iso_date;
 
-                    let timeSpan = 'Off Duty / Leave';
-                    if (entry.is_work_shift) {
-                        if (entry.all_day) {
-                            timeSpan = 'All day work shift';
-                        } else if (startDt && endDt) {
-                            timeSpan = entry.ends_next_day
-                                ? `${formatReadableTime(startDt)} – ${SHORT_MONTHS[endDt.getMonth()]} ${endDt.getDate()}, ${formatReadableTime(endDt)} (Overnight)`
-                                : `${formatReadableTime(startDt)} – ${formatReadableTime(endDt)}`;
-                        }
-                    }
-                    if (entry.notes) {
-                        timeSpan += ` · ${entry.notes}`;
+                    const isUpcoming = eff.importable && eff.status === 'upcoming';
+                    const canEditRowTime = Boolean(entry.is_work_shift && !entry.all_day && entry.iso_date >= todayIso);
+                    const isChecked = isUpcoming && this.selectedImportEntryKeys.has(entry.entry_key);
+
+                    let badgeHtml = '<span class="import-entry-badge" data-row-badge>Upcoming</span>';
+                    if (eff.status === 'past') {
+                        badgeHtml = '<span class="import-entry-badge past" data-row-badge>Past · Skipped</span>';
+                    } else if (eff.status === 'off_duty') {
+                        badgeHtml = '<span class="import-entry-badge off" data-row-badge>Off · Skipped</span>';
                     }
 
-                    const isUpcoming = entry.importable && entry.status === 'upcoming';
-                    const isChecked = isUpcoming && this.selectedImportEntryKeys.has(entry.entry_key);
-                    let badgeHtml = '<span class="import-entry-badge">Upcoming</span>';
-                    if (entry.status === 'past') {
-                        badgeHtml = '<span class="import-entry-badge past">Past · Skipped</span>';
-                    } else if (entry.status === 'off_duty') {
-                        badgeHtml = '<span class="import-entry-badge off">Off · Skipped</span>';
+                    let timeHtml = '';
+                    if (canEditRowTime) {
+                        timeHtml = `
+                            <div class="import-entry-time-editor">
+                                <input
+                                    type="time"
+                                    class="entry-time-input"
+                                    data-entry-key="${escapeHtml(entry.entry_key)}"
+                                    data-role="start"
+                                    value="${escapeHtml(eff.start24)}"
+                                    aria-label="Shift start time on ${escapeHtml(dateLabel)}"
+                                >
+                                <span class="legend-time-arrow">–</span>
+                                <input
+                                    type="time"
+                                    class="entry-time-input"
+                                    data-entry-key="${escapeHtml(entry.entry_key)}"
+                                    data-role="end"
+                                    value="${escapeHtml(eff.end24)}"
+                                    aria-label="Shift end time on ${escapeHtml(dateLabel)}"
+                                >
+                                <span class="overnight-mini-tag" data-entry-overnight ${eff.endsNextDay ? '' : 'hidden'}>+1d</span>
+                            </div>
+                        `;
+                    } else {
+                        let timeSpan = 'Off Duty / Leave';
+                        if (entry.is_work_shift) {
+                            if (entry.all_day) {
+                                timeSpan = 'All day work shift';
+                            } else if (startDt && endDt) {
+                                timeSpan = eff.endsNextDay
+                                    ? `${formatReadableTime(startDt)} – ${SHORT_MONTHS[endDt.getMonth()]} ${endDt.getDate()}, ${formatReadableTime(endDt)} (Overnight)`
+                                    : `${formatReadableTime(startDt)} – ${formatReadableTime(endDt)}`;
+                            }
+                        }
+                        if (entry.notes) {
+                            timeSpan += ` · ${entry.notes}`;
+                        }
+                        timeHtml = `<span class="import-entry-time">${escapeHtml(timeSpan)}</span>`;
                     }
 
                     return `
-                        <label class="import-entry-row ${isUpcoming ? '' : 'skipped'}">
+                        <div class="import-entry-row ${isUpcoming ? '' : 'skipped'}" data-entry-row="${escapeHtml(entry.entry_key)}">
                             <input
                                 type="checkbox"
                                 class="import-entry-check"
                                 data-entry-key="${escapeHtml(entry.entry_key)}"
+                                aria-label="Include shift on ${escapeHtml(dateLabel)}"
                                 ${isChecked ? 'checked' : ''}
                                 ${isUpcoming ? '' : 'disabled'}
                             >
@@ -4159,19 +4314,50 @@
                             <span class="import-entry-code">${escapeHtml(entry.code || '•')}</span>
                             <span class="import-entry-main">
                                 <span class="import-entry-title">${escapeHtml(entry.label)}</span>
-                                <span class="import-entry-time">${escapeHtml(timeSpan)}</span>
+                                ${timeHtml}
                             </span>
                             ${badgeHtml}
-                        </label>
+                        </div>
                     `;
                 }).join('');
 
-                listEl.querySelectorAll('.import-entry-check:not([disabled])').forEach(chk => {
+                listEl.querySelectorAll('.import-entry-check').forEach(chk => {
                     chk.addEventListener('change', () => {
+                        if (chk.disabled) return;
                         const key = chk.dataset.entryKey;
                         if (chk.checked) this.selectedImportEntryKeys.add(key);
                         else this.selectedImportEntryKeys.delete(key);
                         this.updateCommitImportButtonState();
+                    });
+                });
+
+                listEl.querySelectorAll('.entry-time-input').forEach(inp => {
+                    inp.addEventListener('change', () => {
+                        const key = inp.dataset.entryKey;
+                        const row = listEl.querySelector(`[data-entry-row="${CSS.escape(key)}"]`);
+                        if (!row) return;
+                        const sVal = row.querySelector('[data-role="start"]')?.value || '';
+                        const eVal = row.querySelector('[data-role="end"]')?.value || '';
+                        if (!sVal || !eVal) return;
+                        if (sVal === eVal) {
+                            this.setImportError('Shift start and end time cannot be identical');
+                            return;
+                        }
+                        this.setImportError('');
+                        this.importEntryTimeOverrides[key] = {
+                            start_time_24h: sVal,
+                            end_time_24h: eVal,
+                        };
+                        const targetEntry = (this.activePersonExtraction?.entries || []).find(e => e.entry_key === key);
+                        if (targetEntry) {
+                            const eff = this.getEffectiveEntryTiming(targetEntry);
+                            if (eff.status === 'upcoming') {
+                                this.selectedImportEntryKeys.add(key);
+                            } else {
+                                this.selectedImportEntryKeys.delete(key);
+                            }
+                        }
+                        this.renderImportedPersonSchedule();
                     });
                 });
             }
@@ -4195,8 +4381,16 @@
 
         async handleCommitImportedSchedule() {
             if (!this.activeImportDoc || !this.activePersonExtraction) return;
+            if (this.pendingLocks.has('import_commit')) return;
+
+            // Auto-apply any unapplied legend shift time edits before committing!
+            if (this.legendEditsDirty) {
+                const savedOk = await this.handleSaveLegendTimes(true);
+                if (!savedOk) return;
+            }
+
             const count = this.selectedImportEntryKeys.size;
-            if (count === 0 || this.pendingLocks.has('import_commit')) return;
+            if (count === 0) return;
 
             const calendarId = Number(document.getElementById('importTargetCalSelect')?.value);
             const reminderMinutes = Number(document.getElementById('importReminderSelect')?.value ?? 30);
@@ -4216,6 +4410,7 @@
                             category: 'schedule',
                             tz_offset_minutes: new Date().getTimezoneOffset(),
                             selected_entry_keys: [...this.selectedImportEntryKeys],
+                            entry_time_overrides: this.importEntryTimeOverrides,
                         },
                     });
 
@@ -4383,20 +4578,6 @@
             });
 
             // AI Schedule Import Modal Controls
-            document.getElementById('toggleAiKeyConfigBtn')?.addEventListener('click', () => {
-                const box = document.getElementById('importAiKeyBox');
-                if (box) {
-                    box.hidden = !box.hidden;
-                    if (!box.hidden) document.getElementById('importGeminiKeyInput')?.focus();
-                }
-            });
-            document.getElementById('saveGeminiKeyBtn')?.addEventListener('click', () => this.handleSaveGeminiKey());
-            document.getElementById('importGeminiKeyInput')?.addEventListener('keydown', (e) => {
-                if (e.key === 'Enter') {
-                    e.preventDefault();
-                    this.handleSaveGeminiKey();
-                }
-            });
             document.getElementById('storedImportsSelect')?.addEventListener('change', (e) => {
                 const val = e.target.value;
                 this.loadStoredImportDocument(val ? Number(val) : null);
@@ -4432,6 +4613,7 @@
             }
 
             document.getElementById('reanalyzeDocBtn')?.addEventListener('click', () => this.reanalyzeActiveImportDoc());
+            document.getElementById('saveLegendTimesBtn')?.addEventListener('click', () => this.handleSaveLegendTimes(false));
             document.getElementById('importPersonSelect')?.addEventListener('change', () => this.handleImportPersonChanged(false));
             document.getElementById('rescanPersonBtn')?.addEventListener('click', () => this.handleImportPersonChanged(true));
             document.getElementById('importHideSkippedCheck')?.addEventListener('change', () => this.renderImportedPersonSchedule());

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import date, datetime, timedelta
+import hashlib
 from flask import Response, current_app, g, jsonify, request
 from sqlalchemy import or_
 
@@ -13,20 +14,22 @@ from app.models import (
     UserCalendar,
     VALID_CATEGORIES,
     db,
+    utcnow_naive,
 )
-from app.push_service import notify_partners_activity, run_parallel_side_effects, schedule_event_reminder
+from app.push_service import local_to_utc_naive, notify_partners_activity, run_parallel_side_effects, schedule_event_reminder
 from app.schedule_import_service import (
+    DEFAULT_MAX_DAILY_AI_SCANS_PER_USER,
     ScheduleImportError,
     clamp_valid_reminder_for_shift,
     delete_document_bytes,
     extract_person_schedule,
     friendly_short_name,
     get_ai_status,
-    get_configured_gemini_key,
+    parse_hhmm,
     read_document_bytes,
     run_and_persist_overview,
-    save_gemini_api_key,
     store_document_bytes,
+    update_document_legend_times,
     validate_and_normalize_upload,
 )
 from app.security import rate_limit
@@ -57,20 +60,21 @@ def imports_ai_status():
     return jsonify(get_ai_status()), 200
 
 
-@api_bp.route('/imports/ai-config', methods=['POST'])
-@login_required
-@rate_limit('imports_ai_config', limit=12, window_seconds=60)
-def imports_save_ai_config():
-    data = request.get_json(silent=True) or {}
-    raw_key = data.get('api_key')
-    if raw_key is None:
-        return jsonify({'error': 'api_key is required'}), 400
-    try:
-        status = save_gemini_api_key(str(raw_key))
-        msg = 'Google Gemini AI key saved' if status['configured'] else 'Saved Gemini API key removed'
-        return jsonify({**status, 'message': msg}), 200
-    except ScheduleImportError as exc:
-        return jsonify({'error': exc.message, 'code': exc.code}), exc.status_code
+def _check_user_daily_ai_quota(user_id: int) -> str | None:
+    max_daily = int(
+        current_app.config.get('MAX_DAILY_AI_IMPORTS_PER_USER', DEFAULT_MAX_DAILY_AI_SCANS_PER_USER)
+    )
+    window_start = utcnow_naive() - timedelta(hours=24)
+    recent_count = ScheduleDocument.query.filter(
+        ScheduleDocument.uploaded_by_id == user_id,
+        ScheduleDocument.created_at >= window_start,
+    ).count()
+    if recent_count >= max_daily:
+        return (
+            f'Daily AI import limit reached ({max_daily} schedule uploads per 24 hours). '
+            'You can still pick names from your Stored Schedules above, or try again tomorrow.'
+        )
+    return None
 
 
 @api_bp.route('/imports', methods=['GET'])
@@ -124,6 +128,19 @@ def upload_schedule_document():
             uploaded.filename,
             uploaded.mimetype or '',
         )
+        file_hash = hashlib.sha256(norm_bytes).hexdigest()
+
+        # Check SHA-256 cache before checking daily AI scan quota (cached duplicate files cost 0 AI calls!)
+        cached_source = (
+            ScheduleDocument.query.filter_by(file_sha256=file_hash, analysis_status='analyzed')
+            .order_by(ScheduleDocument.updated_at.desc())
+            .first()
+        )
+        if cached_source is None:
+            quota_err = _check_user_daily_ai_quota(user.id)
+            if quota_err:
+                return jsonify({'error': quota_err, 'code': 'daily_quota_exceeded'}), 429
+
         backend, storage_key = store_document_bytes(norm_bytes, safe_name, mime_type)
     except ScheduleImportError as exc:
         return jsonify({'error': exc.message, 'code': exc.code}), exc.status_code
@@ -134,40 +151,44 @@ def upload_schedule_document():
         original_filename=uploaded.filename[:255],
         mime_type=mime_type,
         file_size=len(norm_bytes),
+        file_sha256=file_hash,
         storage_backend=backend,
         storage_key=storage_key,
         document_title=uploaded.filename[:220],
-        analysis_status='pending_key',
+        analysis_status='pending',
     )
     db.session.add(doc)
     db.session.commit()
 
-    ai_status = get_ai_status()
-    if not ai_status['configured']:
+    # Reuse already-analyzed SHA-256 match immediately (0 extra Gemini API calls!)
+    if cached_source is not None:
+        doc.document_title = cached_source.document_title or doc.original_filename
+        doc.organization_unit = cached_source.organization_unit
+        doc.period_label = cached_source.period_label
+        doc.analysis_status = 'analyzed'
+        doc.analysis_error = ''
+        doc.analysis_json = cached_source.analysis_json
+        db.session.commit()
         return jsonify({
             'document': doc.to_dict(include_details=True),
-            'needs_api_key': True,
-            'ai': ai_status,
-            'message': 'File stored! Paste your Google Gemini API key to analyze names and shifts.',
+            'cached': True,
         }), 201
 
     try:
         doc = run_and_persist_overview(doc, tz_offset_minutes=tz_offset_minutes)
     except ScheduleImportError as exc:
-        doc.analysis_status = 'pending_key' if exc.code in ('missing_api_key', 'invalid_api_key') else 'failed'
+        doc.analysis_status = 'failed'
         doc.analysis_error = exc.message
         db.session.commit()
         return jsonify({
             'error': exc.message,
             'code': exc.code,
             'document': doc.to_dict(include_details=True),
-            'needs_api_key': exc.code in ('missing_api_key', 'invalid_api_key'),
         }), exc.status_code
 
     return jsonify({
         'document': doc.to_dict(include_details=True),
-        'needs_api_key': False,
-        'ai': ai_status,
+        'cached': False,
     }), 201
 
 
@@ -224,21 +245,50 @@ def reanalyze_schedule_document(doc_id: int):
     try:
         doc = run_and_persist_overview(doc, tz_offset_minutes=tz_offset_minutes)
     except ScheduleImportError as exc:
-        doc.analysis_status = 'pending_key' if exc.code in ('missing_api_key', 'invalid_api_key') else 'failed'
+        doc.analysis_status = 'failed'
         doc.analysis_error = exc.message
         db.session.commit()
         return jsonify({
             'error': exc.message,
             'code': exc.code,
             'document': doc.to_dict(include_details=True),
-            'needs_api_key': exc.code in ('missing_api_key', 'invalid_api_key'),
         }), exc.status_code
 
     return jsonify({
         'document': doc.to_dict(include_details=True),
-        'needs_api_key': False,
-        'ai': get_ai_status(),
     }), 200
+
+
+@api_bp.route('/imports/<int:doc_id>/legend', methods=['PATCH'])
+@login_required
+@rate_limit('imports_legend_patch', limit=40, window_seconds=60)
+def patch_schedule_document_legend(doc_id: int):
+    user: User = g.current_user
+    doc, err = _require_document_access(doc_id, user.id)
+    if err:
+        return err
+
+    data = request.get_json(silent=True) or {}
+    updates = data.get('legend')
+    person_name = (data.get('person_name') or '').strip()
+    tz_offset_minutes = _clamp_tz_offset(data.get('tz_offset_minutes', 0))
+
+    try:
+        doc = update_document_legend_times(doc, updates)
+        response_payload: dict = {
+            'document': doc.to_dict(include_details=True),
+            'message': 'Shift times updated',
+        }
+        if person_name:
+            response_payload['person_schedule'] = extract_person_schedule(
+                doc,
+                selected_name=person_name,
+                tz_offset_minutes=tz_offset_minutes,
+                force_refresh=False,
+            )
+        return jsonify(response_payload), 200
+    except ScheduleImportError as exc:
+        return jsonify({'error': exc.message, 'code': exc.code}), exc.status_code
 
 
 @api_bp.route('/imports/<int:doc_id>/extract-schedule', methods=['POST'])
@@ -311,6 +361,8 @@ def commit_imported_person_schedule(doc_id: int):
         if isinstance(selected_keys_raw, list)
         else None
     )
+    raw_overrides = data.get('entry_time_overrides')
+    entry_overrides: dict[str, dict] = raw_overrides if isinstance(raw_overrides, dict) else {}
 
     try:
         extracted = extract_person_schedule(
@@ -341,6 +393,7 @@ def commit_imported_person_schedule(doc_id: int):
     skipped_past = 0
     skipped_duplicates = 0
     skipped_unchecked = 0
+    now_utc = utcnow_naive()
 
     for entry in extracted['entries']:
         # Rule 1: NEVER import Off-Duty / Leave entries
@@ -348,19 +401,41 @@ def commit_imported_person_schedule(doc_id: int):
             skipped_off_duty += 1
             continue
 
-        # Rule 2: NEVER import past shifts
-        if entry.get('status') == 'past' or not entry.get('importable'):
+        entry_key = entry['entry_key']
+        override = entry_overrides.get(entry_key)
+        all_day = bool(entry.get('all_day', False))
+
+        if isinstance(override, dict) and not all_day:
+            ov_start = parse_hhmm(str(override.get('start_time_24h') or ''))
+            ov_end = parse_hhmm(str(override.get('end_time_24h') or ''))
+            if not ov_start or not ov_end:
+                return jsonify({'error': f'Invalid custom shift time on {entry.get("iso_date")}'}), 400
+            if ov_start == ov_end:
+                return jsonify({'error': f'Shift start and end time cannot be identical on {entry.get("iso_date")}'}), 400
+            base_date = date.fromisoformat(entry['iso_date'])
+            start_dt = datetime.combine(base_date, ov_start)
+            end_date = base_date + timedelta(days=1) if ov_end < ov_start else base_date
+            end_dt = datetime.combine(end_date, ov_end)
+        else:
+            start_dt = parse_local_datetime(entry['start_time'])
+            end_dt = parse_local_datetime(entry['end_time'])
+
+        # Rule 2: Re-evaluate future-only status AFTER applying any user time edits!
+        if all_day:
+            now_local_date = (now_utc - timedelta(minutes=tz_offset_minutes)).date()
+            is_past_now = start_dt.date() < now_local_date
+        else:
+            start_utc = local_to_utc_naive(start_dt, tz_offset_minutes)
+            is_past_now = start_utc < (now_utc - timedelta(seconds=5))
+
+        if is_past_now:
             skipped_past += 1
             continue
 
         # Rule 3: Respect user's checkboxes on upcoming shifts
-        if selected_keys_filter is not None and entry['entry_key'] not in selected_keys_filter:
+        if selected_keys_filter is not None and entry_key not in selected_keys_filter:
             skipped_unchecked += 1
             continue
-
-        start_dt = parse_local_datetime(entry['start_time'])
-        end_dt = parse_local_datetime(entry['end_time'])
-        all_day = bool(entry.get('all_day', False))
 
         resolved_rem = clamp_valid_reminder_for_shift(
             start_dt=start_dt,

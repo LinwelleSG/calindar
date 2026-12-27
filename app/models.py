@@ -50,6 +50,12 @@ def ensure_schema_ready(database: SQLAlchemy) -> None:
             if 'tz_offset_minutes' not in note_cols:
                 with database.engine.begin() as conn:
                     conn.execute(text('ALTER TABLE shared_notes ADD COLUMN tz_offset_minutes INTEGER NOT NULL DEFAULT 0'))
+
+        if 'schedule_documents' in table_names:
+            doc_cols = {c['name'] for c in inspector.get_columns('schedule_documents')}
+            if 'file_sha256' not in doc_cols:
+                with database.engine.begin() as conn:
+                    conn.execute(text("ALTER TABLE schedule_documents ADD COLUMN file_sha256 VARCHAR(64) NOT NULL DEFAULT ''"))
     except Exception:
         pass
 
@@ -354,6 +360,7 @@ class ScheduleDocument(db.Model):
     original_filename = db.Column(db.String(255), nullable=False)
     mime_type = db.Column(db.String(80), nullable=False)
     file_size = db.Column(db.Integer, nullable=False, default=0)
+    file_sha256 = db.Column(db.String(64), nullable=False, default='', index=True)
     storage_backend = db.Column(db.String(24), nullable=False, default='local')
     storage_key = db.Column(db.String(300), nullable=False, unique=True)
 
@@ -409,6 +416,7 @@ class ScheduleDocument(db.Model):
         }
         if include_details:
             result['schedule_format'] = analysis.get('schedule_format', 'roster_matrix')
+            result['has_explicit_legend'] = bool(analysis.get('has_explicit_legend', True))
             result['people'] = people
             result['legend'] = legend
             result['columns'] = columns

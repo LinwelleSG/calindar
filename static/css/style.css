@@ -2472,8 +2472,148 @@ button:disabled {
 
 .import-legend-wrap {
     margin-top: 0.25rem;
-    padding-top: 0.5rem;
+    padding-top: 0.55rem;
     border-top: 1px solid var(--border);
+    display: flex;
+    flex-direction: column;
+    gap: 0.5rem;
+}
+
+.import-legend-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.45rem;
+    flex-wrap: wrap;
+}
+
+.import-legend-head .space-label {
+    margin-bottom: 0;
+}
+
+.import-estimated-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.3rem;
+    font-size: 0.69rem;
+    font-weight: 700;
+    padding: 0.14rem 0.5rem;
+    border-radius: 999px;
+    background: var(--amber-soft);
+    color: var(--amber);
+    border: 1px solid rgba(201, 138, 59, 0.35);
+}
+
+.import-legend-hint {
+    font-size: 0.75rem;
+    color: var(--text-secondary);
+    line-height: 1.35;
+}
+
+.import-legend-hint.highlight {
+    background: var(--amber-soft);
+    color: var(--text-main);
+    border: 1px solid rgba(201, 138, 59, 0.32);
+    border-radius: var(--radius-sm);
+    padding: 0.45rem 0.6rem;
+}
+
+.import-legend-work-list {
+    display: flex;
+    flex-direction: column;
+    gap: 0.45rem;
+}
+
+.legend-edit-row {
+    background: var(--bg-surface);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    padding: 0.48rem 0.6rem;
+    display: flex;
+    flex-direction: column;
+    gap: 0.38rem;
+}
+
+.legend-edit-top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.45rem;
+    min-width: 0;
+}
+
+.legend-edit-name {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.4rem;
+    min-width: 0;
+    font-size: 0.78rem;
+    font-weight: 600;
+}
+
+.legend-edit-name code {
+    font-family: var(--font-mono);
+    font-weight: 700;
+    font-size: 0.74rem;
+    padding: 0.1rem 0.38rem;
+    border-radius: 5px;
+    background: var(--accent-soft);
+    color: var(--accent);
+    flex-shrink: 0;
+}
+
+.legend-edit-name span {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.overnight-mini-tag {
+    font-size: 0.66rem;
+    font-weight: 700;
+    padding: 0.08rem 0.4rem;
+    border-radius: 999px;
+    background: var(--plum-soft);
+    color: var(--plum);
+    flex-shrink: 0;
+    white-space: nowrap;
+}
+
+.legend-edit-times {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
+    align-items: center;
+    gap: 0.38rem;
+}
+
+.legend-time-arrow {
+    font-size: 0.75rem;
+    color: var(--text-muted);
+    font-weight: 600;
+}
+
+.legend-time-input,
+.entry-time-input {
+    width: 100%;
+    min-width: 0;
+    padding: 0.28rem 0.45rem;
+    border-radius: 6px;
+    border: 1px solid var(--border-strong);
+    background: var(--bg-app);
+    color: var(--text-main);
+    font-size: 0.77rem;
+    font-weight: 600;
+}
+
+.legend-time-input:focus,
+.entry-time-input:focus {
+    outline: none;
+    border-color: var(--accent);
+    background: var(--bg-surface);
+}
+
+.import-legend-actions {
+    padding-top: 0.1rem;
 }
 
 .import-legend-list {
@@ -2672,6 +2812,7 @@ button:disabled {
     min-width: 0;
     display: flex;
     flex-direction: column;
+    gap: 0.22rem;
     line-height: 1.25;
 }
 
@@ -2685,6 +2826,20 @@ button:disabled {
 .import-entry-time {
     font-size: 0.74rem;
     color: var(--text-secondary);
+}
+
+.import-entry-time-editor {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.32rem;
+    flex-wrap: wrap;
+}
+
+.import-entry-time-editor .entry-time-input {
+    width: auto;
+    max-width: 122px;
+    padding: 0.2rem 0.38rem;
+    font-size: 0.74rem;
 }
 
 .import-entry-badge {
@@ -2729,7 +2884,9 @@ button:disabled {
     }
 
     .import-ai-key-row input,
-    .stored-imports-left select {
+    .stored-imports-left select,
+    .legend-time-input,
+    .import-entry-time-editor .entry-time-input {
         font-size: 16px;
     }
 }

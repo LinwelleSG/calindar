@@ -802,45 +802,23 @@ class CalindarTestCase(unittest.TestCase):
         )
         self.assertEqual(bad_upload.status_code, 400)
 
-        # 2. Before API key / adapter is configured, image is STILL stored safely with needs_api_key=True
-        self.app.config['GEMINI_API_KEY'] = ''
-        self.app.config['AI_ANALYZER_ADAPTER'] = None
-        pending_upload = self.maya.post(
-            '/api/imports/upload',
-            data={
-                'file': (io.BytesIO(png_bytes), 'dialysis_roster_dec.png'),
-                'calendar_id': str(cal_id),
-                'tz_offset_minutes': str(tz_off),
-            },
-            content_type='multipart/form-data',
-        )
-        self.assertEqual(pending_upload.status_code, 201)
-        pending_json = pending_upload.get_json()
-        self.assertTrue(pending_json['needs_api_key'])
-        img_doc_id = pending_json['document']['id']
+        # 2. Verify zero API-key UI exists in customer-facing HTML and public /api/imports/ai-config is removed
+        home_html = self.maya.get('/').get_data(as_text=True)
+        self.assertNotIn('importAiKeyBox', home_html)
+        self.assertNotIn('importGeminiKeyInput', home_html)
+        self.assertNotIn('Connect Gemini Key', home_html)
+        self.assertEqual(self.maya.post('/api/imports/ai-config', json={'api_key': 'anything'}).status_code, 404)
+        self.assertNotIn('key_hint', self.maya.get('/api/imports/ai-status').get_json())
 
-        # Stored image bytes stream back cleanly via /api/imports/<id>/file
-        streamed_img = self.maya.get(f'/api/imports/{img_doc_id}/file')
-        self.assertEqual(streamed_img.status_code, 200)
-        self.assertIn('image/', streamed_img.content_type)
-        self.assertGreater(len(streamed_img.data), 100)
+        # 3. Install deterministic hospital nursing roster AI adapter (counting AI calls to verify SHA-256 caching!)
+        overview_call_counter = {'calls': 0}
 
-        # 3. Validate API key endpoint rejects malformed keys and masks valid keys
-        bad_key_res = self.maya.post('/api/imports/ai-config', json={'api_key': 'short'})
-        self.assertEqual(bad_key_res.status_code, 400)
-        good_key_res = self.maya.post(
-            '/api/imports/ai-config',
-            json={'api_key': 'AIzaSyTestFakeKeyForUnitTesting123456'},
-        )
-        self.assertEqual(good_key_res.status_code, 200)
-        self.assertTrue(good_key_res.get_json()['configured'])
-        self.assertEqual(good_key_res.get_json()['key_hint'], '••••3456')
-
-        # 4. Install deterministic hospital nursing roster AI adapter (modeled on attached hospital sheet)
         class FakeHospitalRosterAdapter:
             def analyze_overview(self, *, file_bytes, mime_type, reference_date):
+                overview_call_counter['calls'] += 1
                 return {
                     'is_schedule_document': True,
+                    'has_explicit_legend': True,
                     'schedule_format': 'roster_matrix',
                     'document_title': 'Nursing Staff Schedule (Dialmed)',
                     'organization_unit': 'Artificial Kidney Unit (Dialysis Unit) — James L. Gordon Memorial Hospital',
@@ -895,10 +873,43 @@ class CalindarTestCase(unittest.TestCase):
 
         self.app.config['AI_ANALYZER_ADAPTER'] = FakeHospitalRosterAdapter()
 
-        # Re-analyze the already-stored PNG document
-        reanalyzed = self.maya.post(f'/api/imports/{img_doc_id}/analyze', json={'tz_offset_minutes': tz_off})
-        self.assertEqual(reanalyzed.status_code, 200)
-        doc_info = reanalyzed.get_json()['document']
+        # 4. Upload PNG schedule image -> analyzed immediately using server-managed AI adapter
+        first_upload = self.maya.post(
+            '/api/imports/upload',
+            data={
+                'file': (io.BytesIO(png_bytes), 'dialysis_roster_dec.png'),
+                'calendar_id': str(cal_id),
+                'tz_offset_minutes': str(tz_off),
+            },
+            content_type='multipart/form-data',
+        )
+        self.assertEqual(first_upload.status_code, 201)
+        first_json = first_upload.get_json()
+        self.assertFalse(first_json['cached'])
+        self.assertEqual(overview_call_counter['calls'], 1)
+        doc_info = first_json['document']
+        img_doc_id = doc_info['id']
+
+        # Stored image bytes stream back cleanly via /api/imports/<id>/file
+        streamed_img = self.maya.get(f'/api/imports/{img_doc_id}/file')
+        self.assertEqual(streamed_img.status_code, 200)
+        self.assertIn('image/', streamed_img.content_type)
+        self.assertGreater(len(streamed_img.data), 100)
+
+        # Uploading the exact same image again hits SHA-256 cache (0 extra AI calls!)
+        dup_img_upload = self.alex.post(
+            '/api/imports/upload',
+            data={
+                'file': (io.BytesIO(png_bytes), 'copy_of_roster.png'),
+                'calendar_id': str(cal_id),
+                'tz_offset_minutes': str(tz_off),
+            },
+            content_type='multipart/form-data',
+        )
+        self.assertEqual(dup_img_upload.status_code, 201)
+        self.assertTrue(dup_img_upload.get_json()['cached'])
+        self.assertEqual(overview_call_counter['calls'], 1)
+        self.alex.delete(f'/api/imports/{dup_img_upload.get_json()["document"]["id"]}')
 
         # Non-person summary/header/signatory rows MUST be filtered out automatically!
         extracted_names = [p['name'] for p in doc_info['people']]
@@ -1055,6 +1066,139 @@ class CalindarTestCase(unittest.TestCase):
         self.assertTrue(n2.get_json().get('deduplicated'))
         self.assertEqual(n1.get_json()['id'], n2.get_json()['id'])
         self.assertEqual(len(self.maya.get('/api/notes').get_json()), 1)
+
+    def test_no_legend_schedule_legend_time_editing_and_per_shift_overrides(self):
+        """Verify schedules without a printed legend allow editing AI-estimated shift legend times and individual day times."""
+        import io
+        from PIL import Image
+
+        self._register(self.maya, 'maya', 'pass1234', 'Maya Lin')
+        cal_res = self.maya.post('/api/calendars', json={'name': 'Prod Support Space', 'emoji': '💼'})
+        cal_id = cal_res.get_json()['id']
+
+        tz_off = -480
+        now_local = utcnow_naive() - timedelta(minutes=tz_off)
+        d1 = (now_local + timedelta(days=2)).date().isoformat()
+        d2 = (now_local + timedelta(days=3)).date().isoformat()
+        d3 = (now_local + timedelta(days=4)).date().isoformat()
+        d4 = (now_local + timedelta(days=5)).date().isoformat()
+
+        class FakeNoLegendSupportAdapter:
+            def analyze_overview(self, *, file_bytes, mime_type, reference_date):
+                return {
+                    'is_schedule_document': True,
+                    'has_explicit_legend': False,
+                    'schedule_format': 'roster_matrix',
+                    'document_title': 'Production Support Schedule',
+                    'organization_unit': '',
+                    'period_label': 'December – January',
+                    'columns': [
+                        {'col_index': 1, 'header': '29', 'iso_date': d1},
+                        {'col_index': 2, 'header': '30', 'iso_date': d2},
+                        {'col_index': 3, 'header': '31', 'iso_date': d3},
+                        {'col_index': 4, 'header': '1', 'iso_date': d4},
+                    ],
+                    'legend': [
+                        {'code': 'AM', 'label': 'Morning Shift', 'is_work_shift': True, 'all_day': False, 'start_time_24h': '06:00', 'end_time_24h': '14:00', 'ends_next_day': False},
+                        {'code': 'PM', 'label': 'Afternoon Shift', 'is_work_shift': True, 'all_day': False, 'start_time_24h': '14:00', 'end_time_24h': '22:00', 'ends_next_day': False},
+                        {'code': 'GY', 'label': 'Graveyard Shift', 'is_work_shift': True, 'all_day': False, 'start_time_24h': '22:00', 'end_time_24h': '06:00', 'ends_next_day': True},
+                        {'code': 'VL', 'label': 'Vacation Leave', 'is_work_shift': False, 'all_day': True, 'start_time_24h': '', 'end_time_24h': '', 'ends_next_day': False},
+                    ],
+                    'people': [
+                        {'name': 'Marwin Bello', 'group': '', 'row_order': 1},
+                        {'name': 'Wendell Segundo', 'group': '', 'row_order': 2},
+                    ],
+                }
+
+            def extract_person(self, *, file_bytes, mime_type, person_name, analysis):
+                return {
+                    'person_name': person_name,
+                    'row_total_printed': '',
+                    'verification_note': '',
+                    'entries': [
+                        {'iso_date': d1, 'column_header': '29', 'code': 'AM', 'label': 'Morning Shift', 'is_work_shift': True, 'all_day': False, 'start_time_24h': '06:00', 'end_time_24h': '14:00', 'ends_next_day': False, 'notes': ''},
+                        {'iso_date': d2, 'column_header': '30', 'code': 'PM', 'label': 'Afternoon Shift', 'is_work_shift': True, 'all_day': False, 'start_time_24h': '14:00', 'end_time_24h': '22:00', 'ends_next_day': False, 'notes': ''},
+                        {'iso_date': d3, 'column_header': '31', 'code': 'GY', 'label': 'Graveyard Shift', 'is_work_shift': True, 'all_day': False, 'start_time_24h': '22:00', 'end_time_24h': '06:00', 'ends_next_day': True, 'notes': ''},
+                        {'iso_date': d4, 'column_header': '1', 'code': 'VL', 'label': 'Vacation Leave', 'is_work_shift': False, 'all_day': True, 'start_time_24h': '', 'end_time_24h': '', 'ends_next_day': False, 'notes': ''},
+                    ],
+                }
+
+        self.app.config['AI_ANALYZER_ADAPTER'] = FakeNoLegendSupportAdapter()
+
+        img_buf = io.BytesIO()
+        Image.new('RGB', (480, 260), color=(240, 240, 240)).save(img_buf, format='PNG')
+        up_res = self.maya.post(
+            '/api/imports/upload',
+            data={'file': (io.BytesIO(img_buf.getvalue()), 'prod_support.png'), 'calendar_id': str(cal_id)},
+            content_type='multipart/form-data',
+        )
+        self.assertEqual(up_res.status_code, 201)
+        doc = up_res.get_json()['document']
+        doc_id = doc['id']
+        self.assertFalse(doc['has_explicit_legend'])
+
+        # Extract Wendell Segundo initially (uses AI-guessed 06:00-14:00, 14:00-22:00, 22:00-06:00)
+        ext1 = self.maya.post(
+            f'/api/imports/{doc_id}/extract-schedule',
+            json={'person_name': 'Wendell Segundo', 'tz_offset_minutes': tz_off},
+        )
+        self.assertEqual(ext1.status_code, 200)
+
+        # Identical start & end time in legend edit is rejected with 400
+        bad_patch = self.maya.patch(
+            f'/api/imports/{doc_id}/legend',
+            json={'legend': [{'code': 'AM', 'start_time_24h': '08:00', 'end_time_24h': '08:00'}]},
+        )
+        self.assertEqual(bad_patch.status_code, 400)
+
+        # User edits the AI-estimated legend hours to match their real workplace shifts
+        patch_res = self.maya.patch(
+            f'/api/imports/{doc_id}/legend',
+            json={
+                'legend': [
+                    {'code': 'AM', 'start_time_24h': '08:00', 'end_time_24h': '17:00'},
+                    {'code': 'PM', 'start_time_24h': '15:00', 'end_time_24h': '23:00'},
+                    {'code': 'GY', 'start_time_24h': '23:00', 'end_time_24h': '08:00'},
+                ],
+                'person_name': 'Wendell Segundo',
+                'tz_offset_minutes': tz_off,
+            },
+        )
+        self.assertEqual(patch_res.status_code, 200)
+        patched_entries = patch_res.get_json()['person_schedule']['entries']
+        self.assertEqual(patched_entries[0]['start_time'], f'{d1}T08:00:00')
+        self.assertEqual(patched_entries[0]['end_time'], f'{d1}T17:00:00')
+        self.assertEqual(patched_entries[1]['start_time'], f'{d2}T15:00:00')
+        self.assertEqual(patched_entries[1]['end_time'], f'{d2}T23:00:00')
+        self.assertEqual(patched_entries[2]['start_time'], f'{d3}T23:00:00')
+        self.assertEqual(patched_entries[2]['end_time'], f'{d4}T08:00:00')
+        self.assertTrue(patched_entries[2]['ends_next_day'])
+
+        # User ALSO customizes one individual day's shift hours (d2 PM -> 13:30 to 21:30) right before commit
+        pm_key = patched_entries[1]['entry_key']
+        commit_res = self.maya.post(
+            f'/api/imports/{doc_id}/commit',
+            json={
+                'calendar_id': cal_id,
+                'person_name': 'Wendell Segundo',
+                'include_name_in_title': True,
+                'reminder_minutes': 30,
+                'tz_offset_minutes': tz_off,
+                'selected_entry_keys': [e['entry_key'] for e in patched_entries if e['importable']],
+                'entry_time_overrides': {
+                    pm_key: {'start_time_24h': '13:30', 'end_time_24h': '21:30'},
+                },
+            },
+        )
+        self.assertEqual(commit_res.status_code, 201)
+        events = self.maya.get(f'/api/calendars/{cal_id}/events').get_json()
+        self.assertEqual(len(events), 3)
+        self.assertEqual(events[0]['start_time'], f'{d1}T08:00:00')
+        self.assertEqual(events[0]['end_time'], f'{d1}T17:00:00')
+        self.assertEqual(events[1]['start_time'], f'{d2}T13:30:00')
+        self.assertEqual(events[1]['end_time'], f'{d2}T21:30:00')
+        self.assertEqual(events[2]['start_time'], f'{d3}T23:00:00')
+        self.assertEqual(events[2]['end_time'], f'{d4}T08:00:00')
 
 
 if __name__ == '__main__':

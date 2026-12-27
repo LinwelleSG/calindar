@@ -30,7 +30,7 @@ from PIL import Image, ImageOps
 import requests
 
 from app.blob_sync import _get_blob_adapter, is_blob_sync_active
-from app.models import AppSetting, ScheduleDocument, db, utcnow_naive
+from app.models import ScheduleDocument, db, utcnow_naive
 from app.push_service import local_to_utc_naive
 from config import BASE_DIR, WRITABLE_DIR
 
@@ -38,6 +38,7 @@ logger = logging.getLogger(__name__)
 
 MAX_UPLOAD_BYTES = 15 * 1024 * 1024
 MAX_IMAGE_DIMENSION = 2600
+DEFAULT_MAX_DAILY_AI_SCANS_PER_USER = 20
 
 GEMINI_FALLBACK_MODELS = [
     'gemini-3.5-flash-lite',
@@ -170,15 +171,11 @@ class ScheduleImportError(Exception):
 
 
 # =====================================================================
-# API Key Configuration & Persistence
+# Server-Managed AI Key Resolution (Strictly Backend — Never User-Facing)
 # =====================================================================
 
-def _local_ai_settings_path() -> str:
-    return os.path.join(WRITABLE_DIR, '.ai_settings.json')
-
-
 def get_configured_gemini_key() -> tuple[str, str]:
-    """Return `(api_key, source)` where source is `'env'`, `'saved'`, or `'none'`."""
+    """Return `(api_key, source)` strictly from server config / environment variables."""
     cfg_key = (current_app.config.get('GEMINI_API_KEY') or '').strip()
     if cfg_key:
         return cfg_key, 'env'
@@ -204,82 +201,15 @@ def get_configured_gemini_key() -> tuple[str, str]:
             except Exception:
                 pass
 
-    try:
-        row = db.session.get(AppSetting, 'gemini_api_key')
-        if row and row.value.strip():
-            return row.value.strip(), 'saved'
-    except Exception:
-        pass
-
-    if not current_app.testing:
-        settings_path = _local_ai_settings_path()
-        if os.path.exists(settings_path):
-            try:
-                with open(settings_path, 'r', encoding='utf-8') as fp:
-                    saved = json.load(fp)
-                    key_val = (saved.get('gemini_api_key') or '').strip()
-                    if key_val:
-                        return key_val, 'saved'
-            except (OSError, ValueError):
-                pass
-
     return '', 'none'
 
 
-def save_gemini_api_key(raw_key: str) -> dict:
-    clean = (raw_key or '').strip().strip('"').strip("'")
-    if clean:
-        if len(clean) < 20 or len(clean) > 256 or any(ch.isspace() for ch in clean):
-            raise ScheduleImportError(
-                'Invalid Gemini API key format — paste a valid key from Google AI Studio',
-                status_code=400,
-                code='invalid_api_key',
-            )
-
-    row = db.session.get(AppSetting, 'gemini_api_key')
-    if clean:
-        if row:
-            row.value = clean
-            row.updated_at = utcnow_naive()
-        else:
-            db.session.add(AppSetting(key='gemini_api_key', value=clean))
-    elif row:
-        db.session.delete(row)
-    db.session.commit()
-
-    if not current_app.testing:
-        settings_path = _local_ai_settings_path()
-        try:
-            if clean:
-                with open(settings_path, 'w', encoding='utf-8') as fp:
-                    json.dump({'gemini_api_key': clean}, fp)
-            elif os.path.exists(settings_path):
-                os.remove(settings_path)
-        except OSError:
-            pass
-
-    return get_ai_status()
-
-
 def get_ai_status() -> dict:
+    """Public capability flag — never exposes key hints or provider secrets to end users."""
     if current_app.config.get('AI_ANALYZER_ADAPTER') is not None:
-        return {
-            'configured': True,
-            'provider': 'google-gemini',
-            'model': current_app.config.get('GEMINI_MODEL', 'gemini-3.5-flash-lite'),
-            'key_hint': '••••TEST',
-            'source': 'test',
-        }
-
-    key, source = get_configured_gemini_key()
-    hint = f'••••{key[-4:]}' if len(key) >= 8 else ''
-    return {
-        'configured': bool(key),
-        'provider': 'google-gemini',
-        'model': current_app.config.get('GEMINI_MODEL', 'gemini-3.5-flash-lite'),
-        'key_hint': hint,
-        'source': source,
-    }
+        return {'available': True}
+    key, _ = get_configured_gemini_key()
+    return {'available': bool(key)}
 
 
 # =====================================================================
@@ -631,6 +561,7 @@ OVERVIEW_RESPONSE_SCHEMA = {
     'type': 'OBJECT',
     'properties': {
         'is_schedule_document': {'type': 'BOOLEAN'},
+        'has_explicit_legend': {'type': 'BOOLEAN'},
         'schedule_format': {'type': 'STRING'},
         'document_title': {'type': 'STRING'},
         'organization_unit': {'type': 'STRING'},
@@ -686,6 +617,7 @@ OVERVIEW_RESPONSE_SCHEMA = {
     },
     'required': [
         'is_schedule_document',
+        'has_explicit_legend',
         'schedule_format',
         'document_title',
         'organization_unit',
@@ -794,9 +726,9 @@ def _call_gemini_structured_json(
     api_key, _ = get_configured_gemini_key()
     if not api_key:
         raise ScheduleImportError(
-            'Connect your free Google Gemini API key to analyze schedule images & PDFs',
-            status_code=428,
-            code='missing_api_key',
+            'AI schedule analysis is temporarily unavailable right now — please try again shortly',
+            status_code=503,
+            code='ai_unavailable',
         )
 
     preferred_model = (current_app.config.get('GEMINI_MODEL') or 'gemini-3.5-flash-lite').strip()
@@ -880,10 +812,11 @@ def _call_gemini_structured_json(
                 or 'Invalid or unauthorized Gemini API key'
             )
             if 'API key not valid' in detail or 'API_KEY_INVALID' in str(err_json) or resp.status_code in (401, 403):
+                logger.error('Server GEMINI_API_KEY authentication failed: %s', detail)
                 raise ScheduleImportError(
-                    'Your Google Gemini API key was rejected — please check or update your key',
-                    status_code=401,
-                    code='invalid_api_key',
+                    'AI schedule analysis is temporarily unavailable — please try again later',
+                    status_code=503,
+                    code='ai_unavailable',
                 )
             last_err_msg = f'Gemini request error: {detail}'
             last_status = 400
@@ -960,7 +893,8 @@ Today's reference local date is {reference_local_date.isoformat()}.
 Examine this uploaded schedule image or PDF carefully and return exact JSON matching the schema:
 
 1. `is_schedule_document`: true if this image/PDF contains any work roster, shift table, duty schedule, class timetable, or event schedule; false ONLY if it is completely unrelated to schedules.
-2. `schedule_format`:
+2. `has_explicit_legend`: true ONLY if explicit clock hours or a shift time legend/key are visibly printed on the document (e.g. `"E - 7:00AM-3:00PM"`, `"8:00-5:00"`). Set `has_explicit_legend: false` if the document uses shift codes like `AM`, `PM`, `GY`, `D`, `N` WITHOUT printed clock hours and you had to estimate typical shift times.
+3. `schedule_format`:
    - `"roster_matrix"` if rows represent people/staff and columns represent dates/days with shift codes (such as hospital nursing duty rosters, retail/corporate shift grids).
    - `"direct_events"` if it lists dated or weekly shifts/classes/events directly rather than a multi-person code matrix.
 3. `document_title`: concise title printed on the document (e.g. `"Nursing Staff Schedule (Dialmed)"`).
@@ -1005,6 +939,7 @@ Examine this uploaded schedule image or PDF carefully and return exact JSON matc
 
     return {
         'is_schedule_document': True,
+        'has_explicit_legend': bool(raw.get('has_explicit_legend', True)),
         'schedule_format': fmt,
         'document_title': str(raw.get('document_title') or '').strip()[:220],
         'organization_unit': str(raw.get('organization_unit') or '').strip()[:220],
@@ -1176,7 +1111,7 @@ def _resolve_entries_for_person(
             else:
                 clean_title = f'{clean_title} ({raw_code})'
 
-        entry_key = f'{start_dt.strftime("%Y-%m-%dT%H:%M")}|{end_dt.strftime("%Y-%m-%dT%H:%M")}|{norm_code or clean_title}'
+        entry_key = f'{entry_date.isoformat()}|{norm_code or clean_title}|{idx}'
         resolved.append({
             'entry_key': entry_key,
             'iso_date': entry_date.isoformat(),
@@ -1334,6 +1269,68 @@ STRICT EXTRACTION RULES:
     resolved['verification_note'] = raw_payload.get('verification_note') or ''
     resolved['document'] = doc.to_dict(include_details=False)
     return resolved
+
+
+def update_document_legend_times(doc: ScheduleDocument, updates: list[dict]) -> ScheduleDocument:
+    """
+    Persist user-edited start/end times for shift codes in `doc.analysis_json['legend']`.
+    Automatically recomputes `ends_next_day` when `end_time_24h < start_time_24h`.
+    """
+    if not isinstance(updates, list) or not updates:
+        raise ScheduleImportError('No shift time updates were provided', status_code=400)
+
+    analysis = doc.get_analysis_data()
+    legend: list[dict] = analysis.get('legend') or []
+    if not legend:
+        raise ScheduleImportError('This schedule does not have shift legend codes to update', status_code=400)
+
+    updates_by_code: dict[str, dict] = {}
+    for item in updates:
+        if not isinstance(item, dict):
+            continue
+        code = re.sub(r'\s+', ' ', str(item.get('code') or '')).strip().upper()
+        if not code:
+            continue
+        start_24 = normalize_time_24h(str(item.get('start_time_24h') or ''))
+        end_24 = normalize_time_24h(str(item.get('end_time_24h') or ''))
+        if not start_24 or not end_24:
+            raise ScheduleImportError(
+                f'Please provide valid start and end times for shift "{code}"',
+                status_code=400,
+            )
+        if start_24 == end_24:
+            raise ScheduleImportError(
+                f'Shift "{code}" start and end time cannot be identical ({start_24})',
+                status_code=400,
+            )
+        updates_by_code[code] = {
+            'start_time_24h': start_24,
+            'end_time_24h': end_24,
+            'ends_next_day': end_24 < start_24,
+        }
+
+    if not updates_by_code:
+        raise ScheduleImportError('No valid shift code times were provided', status_code=400)
+
+    changed = False
+    for leg in legend:
+        code = (leg.get('code') or '').strip().upper()
+        if code in updates_by_code and leg.get('is_work_shift'):
+            upd = updates_by_code[code]
+            leg['start_time_24h'] = upd['start_time_24h']
+            leg['end_time_24h'] = upd['end_time_24h']
+            leg['all_day'] = False
+            leg['ends_next_day'] = upd['ends_next_day']
+            changed = True
+
+    if not changed:
+        raise ScheduleImportError('No matching active work shift codes were found to update', status_code=400)
+
+    analysis['legend'] = legend
+    doc.set_analysis_data(analysis)
+    doc.updated_at = utcnow_naive()
+    db.session.commit()
+    return doc
 
 
 def clamp_valid_reminder_for_shift(
