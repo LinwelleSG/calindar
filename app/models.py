@@ -1,3 +1,4 @@
+import json
 from datetime import datetime, timezone
 import secrets
 from flask_sqlalchemy import SQLAlchemy
@@ -323,3 +324,94 @@ class ReminderDispatchLog(db.Model):
     id = db.Column(db.Integer, primary_key=True)
     dispatch_key = db.Column(db.String(180), nullable=False, unique=True, index=True)
     dispatched_at = db.Column(db.DateTime, nullable=False, default=utcnow_naive)
+
+
+class AppSetting(db.Model):
+    __tablename__ = 'app_settings'
+
+    key = db.Column(db.String(80), primary_key=True)
+    value = db.Column(db.Text, nullable=False, default='')
+    updated_at = db.Column(db.DateTime, nullable=False, default=utcnow_naive, onupdate=utcnow_naive)
+
+
+class ScheduleDocument(db.Model):
+    __tablename__ = 'schedule_documents'
+
+    id = db.Column(db.Integer, primary_key=True)
+    uploaded_by_id = db.Column(
+        db.Integer,
+        db.ForeignKey('users.id', ondelete='CASCADE'),
+        nullable=False,
+        index=True,
+    )
+    calendar_id = db.Column(
+        db.Integer,
+        db.ForeignKey('calendars.id', ondelete='SET NULL'),
+        nullable=True,
+        index=True,
+    )
+
+    original_filename = db.Column(db.String(255), nullable=False)
+    mime_type = db.Column(db.String(80), nullable=False)
+    file_size = db.Column(db.Integer, nullable=False, default=0)
+    storage_backend = db.Column(db.String(24), nullable=False, default='local')
+    storage_key = db.Column(db.String(300), nullable=False, unique=True)
+
+    document_title = db.Column(db.String(220), nullable=False, default='')
+    organization_unit = db.Column(db.String(220), nullable=False, default='')
+    period_label = db.Column(db.String(120), nullable=False, default='')
+
+    analysis_status = db.Column(db.String(24), nullable=False, default='pending')
+    analysis_error = db.Column(db.Text, nullable=False, default='')
+    analysis_json = db.Column(db.Text, nullable=False, default='{}')
+
+    created_at = db.Column(db.DateTime, nullable=False, default=utcnow_naive)
+    updated_at = db.Column(db.DateTime, nullable=False, default=utcnow_naive, onupdate=utcnow_naive)
+
+    uploader = db.relationship('User', foreign_keys=[uploaded_by_id])
+    calendar = db.relationship('Calendar', foreign_keys=[calendar_id])
+
+    def get_analysis_data(self) -> dict:
+        if not self.analysis_json:
+            return {}
+        try:
+            parsed = json.loads(self.analysis_json)
+            return parsed if isinstance(parsed, dict) else {}
+        except (TypeError, ValueError):
+            return {}
+
+    def set_analysis_data(self, payload: dict) -> None:
+        self.analysis_json = json.dumps(payload, ensure_ascii=False)
+
+    def to_dict(self, include_details: bool = True) -> dict:
+        analysis = self.get_analysis_data()
+        people = analysis.get('people') if isinstance(analysis.get('people'), list) else []
+        legend = analysis.get('legend') if isinstance(analysis.get('legend'), list) else []
+        columns = analysis.get('columns') if isinstance(analysis.get('columns'), list) else []
+        result = {
+            'id': self.id,
+            'uploaded_by_id': self.uploaded_by_id,
+            'uploader': self.uploader.to_public_dict() if self.uploader else None,
+            'calendar_id': self.calendar_id,
+            'original_filename': self.original_filename,
+            'mime_type': self.mime_type,
+            'is_pdf': self.mime_type == 'application/pdf',
+            'file_size': self.file_size,
+            'file_url': f'/api/imports/{self.id}/file',
+            'document_title': self.document_title or self.original_filename,
+            'organization_unit': self.organization_unit or '',
+            'period_label': self.period_label or '',
+            'analysis_status': self.analysis_status,
+            'analysis_error': self.analysis_error or '',
+            'people_count': len(people),
+            'created_at': self.created_at.isoformat() + 'Z',
+            'updated_at': self.updated_at.isoformat() + 'Z',
+        }
+        if include_details:
+            result['schedule_format'] = analysis.get('schedule_format', 'roster_matrix')
+            result['people'] = people
+            result['legend'] = legend
+            result['columns'] = columns
+            cached_map = analysis.get('person_schedules')
+            result['cached_people'] = list(cached_map.keys()) if isinstance(cached_map, dict) else []
+        return result

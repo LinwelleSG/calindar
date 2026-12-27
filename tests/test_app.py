@@ -1,6 +1,7 @@
+from datetime import timedelta
 import unittest
 from app import create_app, socketio
-from app.models import db
+from app.models import db, utcnow_naive
 from app.security import rate_limiter
 
 
@@ -755,6 +756,305 @@ class CalindarTestCase(unittest.TestCase):
         status_after = self.maya.get('/api/push/status').get_json()
         self.assertEqual(status_after['subscribed_devices'], 1)
         self.assertTrue(status_after['devices'][0]['endpoint_tail'].endswith('personal-phone'))
+
+    def test_ai_schedule_image_and_pdf_import_pipeline(self):
+        """Verify image & PDF storage, AI name extraction dropdown, off-duty filtering, overnight shifts, and future-only import."""
+        import io
+        from PIL import Image
+
+        self._register(self.maya, 'maya', 'pass1234', 'Maya Lin')
+        self._register(self.alex, 'alex', 'pass1234', 'Alex Rivera')
+
+        create_cal = self.maya.post('/api/calendars', json={
+            'name': 'Maya & Alex Duty Sync',
+            'emoji': '💼',
+            'color': '#3D7A99',
+        })
+        self.assertEqual(create_cal.status_code, 201)
+        cal_data = create_cal.get_json()
+        cal_id = cal_data['id']
+        self.alex.post('/api/calendars/join', json={'share_code': cal_data['share_code']})
+
+        tz_off = -480  # UTC+8
+        now_local = utcnow_naive() - timedelta(minutes=tz_off)
+        d_past_2 = (now_local - timedelta(days=2)).date().isoformat()
+        d_past_1 = (now_local - timedelta(days=1)).date().isoformat()
+        d_fut_1 = (now_local + timedelta(days=1)).date().isoformat()
+        d_fut_2 = (now_local + timedelta(days=2)).date().isoformat()
+        d_fut_3 = (now_local + timedelta(days=3)).date().isoformat()
+        d_fut_4 = (now_local + timedelta(days=4)).date().isoformat()
+        d_fut_5 = (now_local + timedelta(days=5)).date().isoformat()
+        d_fut_6 = (now_local + timedelta(days=6)).date().isoformat()
+
+        # Build a valid synthetic schedule PNG image
+        img_buf = io.BytesIO()
+        Image.new('RGB', (640, 420), color=(250, 247, 242)).save(img_buf, format='PNG')
+        png_bytes = img_buf.getvalue()
+
+        # 1. Spoofed non-image / non-PDF bytes are rejected cleanly with 400
+        bad_upload = self.maya.post(
+            '/api/imports/upload',
+            data={
+                'file': (io.BytesIO(b'not-a-real-image-or-pdf'), 'fake.jpg'),
+                'calendar_id': str(cal_id),
+            },
+            content_type='multipart/form-data',
+        )
+        self.assertEqual(bad_upload.status_code, 400)
+
+        # 2. Before API key / adapter is configured, image is STILL stored safely with needs_api_key=True
+        self.app.config['GEMINI_API_KEY'] = ''
+        self.app.config['AI_ANALYZER_ADAPTER'] = None
+        pending_upload = self.maya.post(
+            '/api/imports/upload',
+            data={
+                'file': (io.BytesIO(png_bytes), 'dialysis_roster_dec.png'),
+                'calendar_id': str(cal_id),
+                'tz_offset_minutes': str(tz_off),
+            },
+            content_type='multipart/form-data',
+        )
+        self.assertEqual(pending_upload.status_code, 201)
+        pending_json = pending_upload.get_json()
+        self.assertTrue(pending_json['needs_api_key'])
+        img_doc_id = pending_json['document']['id']
+
+        # Stored image bytes stream back cleanly via /api/imports/<id>/file
+        streamed_img = self.maya.get(f'/api/imports/{img_doc_id}/file')
+        self.assertEqual(streamed_img.status_code, 200)
+        self.assertIn('image/', streamed_img.content_type)
+        self.assertGreater(len(streamed_img.data), 100)
+
+        # 3. Validate API key endpoint rejects malformed keys and masks valid keys
+        bad_key_res = self.maya.post('/api/imports/ai-config', json={'api_key': 'short'})
+        self.assertEqual(bad_key_res.status_code, 400)
+        good_key_res = self.maya.post(
+            '/api/imports/ai-config',
+            json={'api_key': 'AIzaSyTestFakeKeyForUnitTesting123456'},
+        )
+        self.assertEqual(good_key_res.status_code, 200)
+        self.assertTrue(good_key_res.get_json()['configured'])
+        self.assertEqual(good_key_res.get_json()['key_hint'], '••••3456')
+
+        # 4. Install deterministic hospital nursing roster AI adapter (modeled on attached hospital sheet)
+        class FakeHospitalRosterAdapter:
+            def analyze_overview(self, *, file_bytes, mime_type, reference_date):
+                return {
+                    'is_schedule_document': True,
+                    'schedule_format': 'roster_matrix',
+                    'document_title': 'Nursing Staff Schedule (Dialmed)',
+                    'organization_unit': 'Artificial Kidney Unit (Dialysis Unit) — James L. Gordon Memorial Hospital',
+                    'period_label': 'December 16–31, 2026',
+                    'columns': [
+                        {'col_index': 1, 'header': 'P2', 'iso_date': d_past_2},
+                        {'col_index': 2, 'header': 'P1', 'iso_date': d_past_1},
+                        {'col_index': 3, 'header': 'F1', 'iso_date': d_fut_1},
+                        {'col_index': 4, 'header': 'F2', 'iso_date': d_fut_2},
+                        {'col_index': 5, 'header': 'F3', 'iso_date': d_fut_3},
+                        {'col_index': 6, 'header': 'F4', 'iso_date': d_fut_4},
+                        {'col_index': 7, 'header': 'F5', 'iso_date': d_fut_5},
+                    ],
+                    'legend': [
+                        {'code': 'X', 'label': 'OFF DUTY', 'is_work_shift': False, 'all_day': True, 'start_time_24h': '', 'end_time_24h': '', 'ends_next_day': False},
+                        {'code': 'E', 'label': 'Early Morning Shift', 'is_work_shift': True, 'all_day': False, 'start_time_24h': '07:00', 'end_time_24h': '15:00', 'ends_next_day': False},
+                        {'code': 'L', 'label': 'Late Afternoon Shift', 'is_work_shift': True, 'all_day': False, 'start_time_24h': '15:00', 'end_time_24h': '23:00', 'ends_next_day': False},
+                        {'code': 'N', 'label': 'Night Shift', 'is_work_shift': True, 'all_day': False, 'start_time_24h': '23:00', 'end_time_24h': '07:00', 'ends_next_day': True},
+                        {'code': 'AM', 'label': 'Morning Shift (7:00AM-7:OOPM)', 'is_work_shift': True, 'all_day': False, 'start_time_24h': '7:00AM', 'end_time_24h': '7:OOPM', 'ends_next_day': False},
+                        {'code': 'SL', 'label': 'Sick Leave', 'is_work_shift': True, 'all_day': True, 'start_time_24h': '', 'end_time_24h': '', 'ends_next_day': False},
+                        {'code': 'SLP', 'label': 'Speacial Leave Privilege', 'is_work_shift': True, 'all_day': True, 'start_time_24h': '', 'end_time_24h': '', 'ends_next_day': False},
+                    ],
+                    'people': [
+                        {'name': 'NURSES', 'group': '', 'row_order': 0},
+                        {'name': 'Perez, Britney', 'group': 'NURSES', 'row_order': 1},
+                        {'name': 'Pagaduan, Cyreign', 'group': 'NURSES', 'row_order': 2},
+                        {'name': 'Hershey Fiona Rosales', 'group': 'NURSES', 'row_order': 3},
+                        {'name': 'Serafin, Mark Duniel', 'group': 'TECHNICIAN', 'row_order': 4},
+                        {'name': 'E duty', 'group': '', 'row_order': 5},
+                        {'name': 'L duty', 'group': '', 'row_order': 6},
+                        {'name': 'N duty', 'group': '', 'row_order': 7},
+                        {'name': 'Total', 'group': '', 'row_order': 8},
+                        {'name': 'Approved by: Noreen Alcasid Espedido, RN', 'group': '', 'row_order': 9},
+                    ],
+                }
+
+            def extract_person(self, *, file_bytes, mime_type, person_name, analysis):
+                return {
+                    'person_name': person_name,
+                    'row_total_printed': '80',
+                    'verification_note': 'Verified active shifts and off-duty codes',
+                    'entries': [
+                        {'iso_date': d_past_2, 'column_header': 'P2', 'code': 'E', 'label': 'Early Morning Shift', 'is_work_shift': True, 'all_day': False, 'start_time_24h': '07:00', 'end_time_24h': '15:00', 'ends_next_day': False, 'notes': ''},
+                        {'iso_date': d_past_1, 'column_header': 'P1', 'code': 'N', 'label': 'Night Shift', 'is_work_shift': True, 'all_day': False, 'start_time_24h': '23:00', 'end_time_24h': '07:00', 'ends_next_day': True, 'notes': ''},
+                        {'iso_date': d_fut_1, 'column_header': 'F1', 'code': 'X', 'label': 'OFF DUTY', 'is_work_shift': False, 'all_day': True, 'start_time_24h': '', 'end_time_24h': '', 'ends_next_day': False, 'notes': ''},
+                        {'iso_date': d_fut_2, 'column_header': 'F2', 'code': 'SL', 'label': 'Sick Leave', 'is_work_shift': True, 'all_day': True, 'start_time_24h': '', 'end_time_24h': '', 'ends_next_day': False, 'notes': ''},
+                        {'iso_date': d_fut_3, 'column_header': 'F3', 'code': 'E', 'label': 'Early Morning Shift', 'is_work_shift': True, 'all_day': False, 'start_time_24h': '07:00', 'end_time_24h': '15:00', 'ends_next_day': False, 'notes': ''},
+                        {'iso_date': d_fut_4, 'column_header': 'F4', 'code': 'L', 'label': 'Late Afternoon Shift', 'is_work_shift': True, 'all_day': False, 'start_time_24h': '15:00', 'end_time_24h': '23:00', 'ends_next_day': False, 'notes': 'Handwritten update'},
+                        {'iso_date': d_fut_5, 'column_header': 'F5', 'code': 'N', 'label': 'Night Shift', 'is_work_shift': True, 'all_day': False, 'start_time_24h': '23:00', 'end_time_24h': '07:00', 'ends_next_day': True, 'notes': ''},
+                    ],
+                }
+
+        self.app.config['AI_ANALYZER_ADAPTER'] = FakeHospitalRosterAdapter()
+
+        # Re-analyze the already-stored PNG document
+        reanalyzed = self.maya.post(f'/api/imports/{img_doc_id}/analyze', json={'tz_offset_minutes': tz_off})
+        self.assertEqual(reanalyzed.status_code, 200)
+        doc_info = reanalyzed.get_json()['document']
+
+        # Non-person summary/header/signatory rows MUST be filtered out automatically!
+        extracted_names = [p['name'] for p in doc_info['people']]
+        self.assertEqual(
+            extracted_names,
+            [
+                'Perez, Britney',
+                'Pagaduan, Cyreign',
+                'Hershey Fiona Rosales',
+                'Serafin, Mark Duniel',
+            ],
+        )
+
+        # Printed OCR typo "7:OOPM" fixed to "19:00", and SL / SLP forced to is_work_shift=False
+        legend_map = {item['code']: item for item in doc_info['legend']}
+        self.assertEqual(legend_map['AM']['end_time_24h'], '19:00')
+        self.assertFalse(legend_map['SL']['is_work_shift'])
+        self.assertFalse(legend_map['SLP']['is_work_shift'])
+        self.assertTrue(legend_map['N']['ends_next_day'])
+
+        # 5. Also verify PDF upload, storage, and partner access vs outsider isolation
+        pdf_bytes = b'%PDF-1.4\n1 0 obj\n<< /Type /Catalog >>\nendobj\n%%EOF\n'
+        pdf_upload = self.maya.post(
+            '/api/imports/upload',
+            data={
+                'file': (io.BytesIO(pdf_bytes), 'december_nursing_roster.pdf'),
+                'calendar_id': str(cal_id),
+                'tz_offset_minutes': str(tz_off),
+            },
+            content_type='multipart/form-data',
+        )
+        self.assertEqual(pdf_upload.status_code, 201)
+        pdf_doc = pdf_upload.get_json()['document']
+        self.assertTrue(pdf_doc['is_pdf'])
+        pdf_doc_id = pdf_doc['id']
+
+        # Partner Alex (in cal_id) can stream the stored PDF and list stored schedules
+        alex_pdf = self.alex.get(f'/api/imports/{pdf_doc_id}/file')
+        self.assertEqual(alex_pdf.status_code, 200)
+        self.assertEqual(alex_pdf.content_type, 'application/pdf')
+        self.assertEqual(len(self.alex.get('/api/imports').get_json()['documents']), 2)
+
+        # Outsider user cannot access stored schedule documents or stream files (403)
+        outsider = self.app.test_client()
+        self._register(outsider, 'outsider', 'pass1234', 'Outsider')
+        self.assertEqual(outsider.get(f'/api/imports/{pdf_doc_id}').status_code, 403)
+        self.assertEqual(outsider.get(f'/api/imports/{pdf_doc_id}/file').status_code, 403)
+
+        # 6. Extract Perez, Britney's schedule from the dropdown
+        ext_res = self.maya.post(
+            f'/api/imports/{pdf_doc_id}/extract-schedule',
+            json={'person_name': 'Perez, Britney', 'tz_offset_minutes': tz_off},
+        )
+        self.assertEqual(ext_res.status_code, 200)
+        ext_data = ext_res.get_json()
+        self.assertEqual(ext_data['summary']['total_entries'], 7)
+        self.assertEqual(ext_data['summary']['upcoming_importable_count'], 3)
+        self.assertEqual(ext_data['summary']['past_skipped_count'], 2)
+        self.assertEqual(ext_data['summary']['off_duty_skipped_count'], 2)
+
+        # 7. Commit schedule (passing ALL 7 keys to prove server strictly skips past & off-duty items!)
+        all_keys = [e['entry_key'] for e in ext_data['entries']]
+        commit_res = self.maya.post(
+            f'/api/imports/{pdf_doc_id}/commit',
+            json={
+                'calendar_id': cal_id,
+                'person_name': 'Perez, Britney',
+                'include_name_in_title': True,
+                'reminder_minutes': 30,
+                'tz_offset_minutes': tz_off,
+                'selected_entry_keys': all_keys,
+            },
+        )
+        self.assertEqual(commit_res.status_code, 201)
+        commit_json = commit_res.get_json()
+        self.assertEqual(commit_json['created_count'], 3)
+        self.assertEqual(commit_json['skipped_past'], 2)
+        self.assertEqual(commit_json['skipped_off_duty'], 2)
+
+        cal_events = self.maya.get(f'/api/calendars/{cal_id}/events').get_json()
+        self.assertEqual(len(cal_events), 3)
+        self.assertEqual(cal_events[0]['title'], 'Britney · Early Morning Shift (E)')
+        self.assertEqual(cal_events[0]['start_time'], f'{d_fut_3}T07:00:00')
+        self.assertEqual(cal_events[0]['end_time'], f'{d_fut_3}T15:00:00')
+        self.assertEqual(
+            cal_events[0]['location'],
+            'Artificial Kidney Unit (Dialysis Unit) — James L. Gordon Memorial Hospital',
+        )
+
+        # Overnight Night Shift (N: 11:00 PM -> 7:00 AM next day) rolled cleanly to d_fut_6!
+        self.assertEqual(cal_events[2]['title'], 'Britney · Night Shift (N)')
+        self.assertEqual(cal_events[2]['start_time'], f'{d_fut_5}T23:00:00')
+        self.assertEqual(cal_events[2]['end_time'], f'{d_fut_6}T07:00:00')
+
+        # 8. Re-importing the exact same person's schedule prevents duplicate events (409)
+        dup_commit = self.maya.post(
+            f'/api/imports/{pdf_doc_id}/commit',
+            json={
+                'calendar_id': cal_id,
+                'person_name': 'Perez, Britney',
+                'include_name_in_title': True,
+                'reminder_minutes': 30,
+                'tz_offset_minutes': tz_off,
+                'selected_entry_keys': all_keys,
+            },
+        )
+        self.assertEqual(dup_commit.status_code, 409)
+        self.assertEqual(len(self.maya.get(f'/api/calendars/{cal_id}/events').get_json()), 3)
+
+        # 9. Deleting stored PDF removes the stored file while preserving imported calendar shifts
+        del_res = self.maya.delete(f'/api/imports/{pdf_doc_id}')
+        self.assertEqual(del_res.status_code, 200)
+        self.assertEqual(self.maya.get(f'/api/imports/{pdf_doc_id}/file').status_code, 404)
+        self.assertEqual(len(self.maya.get(f'/api/calendars/{cal_id}/events').get_json()), 3)
+
+    def test_rapid_double_submit_idempotency_guards(self):
+        """Verify rapid double-clicks on Create Calendar, Add Event, and Add Reminder never create duplicates."""
+        self._register(self.maya, 'maya', 'pass1234', 'Maya Lin')
+
+        # 1. Rapid double-submit on Create Calendar
+        c1 = self.maya.post('/api/calendars', json={'name': 'Double Tap Cal', 'emoji': '💑'})
+        c2 = self.maya.post('/api/calendars', json={'name': 'Double Tap Cal', 'emoji': '💑'})
+        self.assertEqual(c1.status_code, 201)
+        self.assertEqual(c2.status_code, 200)
+        self.assertTrue(c2.get_json().get('deduplicated'))
+        self.assertEqual(c1.get_json()['id'], c2.get_json()['id'])
+        self.assertEqual(len(self.maya.get('/api/calendars').get_json()), 1)
+        cal_id = c1.get_json()['id']
+
+        # 2. Rapid double-submit on Add Event
+        start_iso = (utcnow_naive() + timedelta(days=2)).strftime('%Y-%m-%dT14:00:00')
+        end_iso = (utcnow_naive() + timedelta(days=2)).strftime('%Y-%m-%dT15:30:00')
+        ev_payload = {
+            'calendar_id': cal_id,
+            'title': 'Date Night Dinner',
+            'start_time': start_iso,
+            'end_time': end_iso,
+            'reminder_minutes': 15,
+            'tz_offset_minutes': 0,
+        }
+        e1 = self.maya.post('/api/events', json=ev_payload)
+        e2 = self.maya.post('/api/events', json=ev_payload)
+        self.assertEqual(e1.status_code, 201)
+        self.assertEqual(e2.status_code, 200)
+        self.assertTrue(e2.get_json().get('deduplicated'))
+        self.assertEqual(e1.get_json()['id'], e2.get_json()['id'])
+        self.assertEqual(len(self.maya.get(f'/api/calendars/{cal_id}/events').get_json()), 1)
+
+        # 3. Rapid double-submit on Add Shared Reminder
+        n1 = self.maya.post(f'/api/calendars/{cal_id}/notes', json={'text': 'Pick up flowers'})
+        n2 = self.maya.post(f'/api/calendars/{cal_id}/notes', json={'text': 'Pick up flowers'})
+        self.assertEqual(n1.status_code, 201)
+        self.assertEqual(n2.status_code, 200)
+        self.assertTrue(n2.get_json().get('deduplicated'))
+        self.assertEqual(n1.get_json()['id'], n2.get_json()['id'])
+        self.assertEqual(len(self.maya.get('/api/notes').get_json()), 1)
 
 
 if __name__ == '__main__':

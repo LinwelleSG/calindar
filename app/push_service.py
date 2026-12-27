@@ -12,6 +12,7 @@ Multi-layer delivery architecture:
 """
 
 import calendar as pycalendar
+import concurrent.futures
 from datetime import datetime, timedelta
 import json
 import logging
@@ -206,19 +207,19 @@ def send_web_push_to_subscriptions(subscriptions: list[PushSubscription], payloa
     dead_sub_ids: list[int] = []
     encoded_data = json.dumps(payload)
 
-    for sub in subscriptions:
-        host = urlparse(sub.endpoint).netloc if sub.endpoint else 'unknown'
+    def _deliver_one(sub_info: dict, sub_id: int, endpoint: str) -> tuple[bool, int | None]:
+        host = urlparse(endpoint).netloc if endpoint else 'unknown'
         try:
             if sender is not None:
-                sender(sub.to_subscription_info(), encoded_data, priv_key, claim_email)
+                sender(sub_info, encoded_data, priv_key, claim_email)
             else:
                 resp = webpush(
-                    subscription_info=sub.to_subscription_info(),
+                    subscription_info=sub_info,
                     data=encoded_data,
                     vapid_private_key=priv_key,
                     vapid_claims={'sub': claim_email},
                     ttl=3600,
-                    timeout=15,
+                    timeout=6,
                     headers={
                         'Urgency': 'high',
                         'Content-Type': 'application/octet-stream',
@@ -229,7 +230,7 @@ def send_web_push_to_subscriptions(subscriptions: list[PushSubscription], payloa
                     f'tag={payload.get("tag")}',
                     flush=True,
                 )
-            delivered += 1
+            return True, None
         except WebPushException as exc:
             status = getattr(exc.response, 'status_code', None)
             body_preview = (getattr(exc.response, 'text', '') or '')[:160]
@@ -237,16 +238,60 @@ def send_web_push_to_subscriptions(subscriptions: list[PushSubscription], payloa
                 f'[calindar-push] webpush_failed host={host} status={status} detail={body_preview}',
                 flush=True,
             )
-            if status in (404, 410):
-                dead_sub_ids.append(sub.id)
+            return False, (sub_id if status in (404, 410) else None)
         except Exception as exc:
             print(f'[calindar-push] webpush_unexpected_error host={host}: {exc}', flush=True)
+            return False, None
+
+    sub_snapshots = [(s.to_subscription_info(), s.id, s.endpoint) for s in subscriptions]
+    if len(sub_snapshots) <= 1 or sender is not None:
+        results = [_deliver_one(info, sid, ep) for info, sid, ep in sub_snapshots]
+    else:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=min(6, len(sub_snapshots))) as pool:
+            results = list(pool.map(lambda item: _deliver_one(*item), sub_snapshots))
+
+    for ok, dead_id in results:
+        if ok:
+            delivered += 1
+        if dead_id is not None:
+            dead_sub_ids.append(dead_id)
 
     if dead_sub_ids:
         PushSubscription.query.filter(PushSubscription.id.in_(dead_sub_ids)).delete(synchronize_session=False)
         db.session.commit()
 
     return delivered
+
+
+def run_parallel_side_effects(app: Flask, *tasks) -> None:
+    """
+    Execute post-commit network side effects (e.g. partner Web Push + Vercel Queue scheduling)
+    concurrently so their latencies overlap instead of stacking sequentially, while still
+    completing before serverless request teardown.
+    """
+    valid_tasks = [t for t in tasks if callable(t)]
+    if not valid_tasks:
+        return
+    if app.testing or len(valid_tasks) == 1:
+        for fn in valid_tasks:
+            try:
+                fn()
+            except Exception as exc:
+                logger.warning('Post-commit task warning: %s', exc)
+        return
+
+    def _wrapped(fn):
+        with app.app_context():
+            try:
+                fn()
+            except Exception as exc:
+                logger.warning('Parallel post-commit task warning: %s', exc)
+            finally:
+                db.session.remove()
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=len(valid_tasks)) as pool:
+        futures = [pool.submit(_wrapped, fn) for fn in valid_tasks]
+        concurrent.futures.wait(futures, timeout=7.0)
 
 
 def get_calendar_member_subscriptions(calendar_id: int, exclude_user_id: int | None = None) -> list[PushSubscription]:

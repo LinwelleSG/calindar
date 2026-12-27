@@ -110,7 +110,9 @@ def apply_security_headers(response):
             'max-age=31536000; includeSubDomains',
         )
     # Cache content-addressed assets & icons while forcing revalidation on unversioned JS/CSS/HTML
-    if request.path.startswith('/api/'):
+    if request.path.startswith('/api/imports/') and request.path.endswith('/file'):
+        response.headers.setdefault('Cache-Control', 'private, max-age=300')
+    elif request.path.startswith('/api/'):
         response.headers['Cache-Control'] = 'no-store'
     elif request.path.startswith('/static/v/'):
         response.headers.setdefault('Cache-Control', 'public, max-age=31536000, immutable')

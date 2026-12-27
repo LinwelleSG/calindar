@@ -186,7 +186,13 @@ class Config:
     SQLALCHEMY_DATABASE_URI = _resolve_database_uri()
     SQLALCHEMY_TRACK_MODIFICATIONS = False
     SQLALCHEMY_ENGINE_OPTIONS = _resolve_engine_options()
-    MAX_CONTENT_LENGTH = 1 * 1024 * 1024
+    MAX_CONTENT_LENGTH = 16 * 1024 * 1024
+
+    GEMINI_API_KEY = (
+        os.environ.get('GEMINI_API_KEY', '').strip()
+        or os.environ.get('GOOGLE_API_KEY', '').strip()
+    )
+    GEMINI_MODEL = os.environ.get('GEMINI_MODEL', 'gemini-3.5-flash-lite').strip() or 'gemini-3.5-flash-lite'
 
     SESSION_COOKIE_NAME = 'calindar_session'
     SESSION_COOKIE_HTTPONLY = True

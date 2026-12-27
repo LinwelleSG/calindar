@@ -22,6 +22,8 @@ logger = logging.getLogger(__name__)
 BLOB_PREFIX = 'db/state-'
 _sync_lock = threading.Lock()
 _loaded_by_db_path: dict[str, str] = {}
+_known_remote_keys_by_db: dict[str, set[str]] = {}
+_last_pull_check_mono: dict[str, float] = {}
 
 
 def _sqlite_file_from_uri(uri: str) -> str | None:
@@ -87,22 +89,35 @@ def _export_clean_sqlite_bytes(db_path: str) -> bytes:
                 pass
 
 
-def pull_latest_snapshot(app: Flask, db) -> None:
+def pull_latest_snapshot(app: Flask, db, is_read_only: bool = False) -> None:
     db_path = _sqlite_file_from_uri(app.config['SQLALCHEMY_DATABASE_URI'])
     if not db_path:
+        return
+
+    now_mono = time.monotonic()
+    if (
+        is_read_only
+        and not app.testing
+        and os.path.exists(db_path)
+        and _loaded_by_db_path.get(db_path)
+        and (now_mono - _last_pull_check_mono.get(db_path, 0.0)) < 1.5
+    ):
         return
 
     adapter = _get_blob_adapter(app)
     with _sync_lock:
         try:
             blobs = list(adapter.query_blobs(prefix=BLOB_PREFIX))
+            _last_pull_check_mono[db_path] = time.monotonic()
         except Exception as exc:
             logger.warning('Vercel Blob list failed during pull: %s', exc)
             return
 
         if not blobs:
+            _known_remote_keys_by_db[db_path] = set()
             return
 
+        _known_remote_keys_by_db[db_path] = {b.pathname for b in blobs}
         latest = max(blobs, key=lambda b: b.pathname)
         if _loaded_by_db_path.get(db_path) == latest.pathname and os.path.exists(db_path):
             return
@@ -147,7 +162,10 @@ def push_latest_snapshot(app: Flask, db) -> None:
             db.session.remove()
             db.engine.dispose()
 
-            existing_blobs = list(adapter.query_blobs(prefix=BLOB_PREFIX))
+            known_keys = _known_remote_keys_by_db.get(db_path)
+            if known_keys is None:
+                known_keys = {b.pathname for b in adapter.query_blobs(prefix=BLOB_PREFIX)}
+
             snap_bytes = _export_clean_sqlite_bytes(db_path)
             new_key = f'{BLOB_PREFIX}{int(time.time() * 1000):015d}-{secrets.token_hex(3)}.sqlite3'
 
@@ -160,13 +178,25 @@ def push_latest_snapshot(app: Flask, db) -> None:
                 allow_overwrite=True,
             )
             _loaded_by_db_path[db_path] = uploaded.pathname
+            _last_pull_check_mono[db_path] = time.monotonic()
 
-            stale_keys = [b.pathname for b in existing_blobs if b.pathname != uploaded.pathname]
+            stale_keys = [k for k in known_keys if k != uploaded.pathname]
+            _known_remote_keys_by_db[db_path] = {uploaded.pathname}
+
             if stale_keys:
-                try:
-                    adapter.delete_blob(stale_keys)
-                except Exception as cleanup_exc:
-                    logger.debug('Old blob cleanup skipped: %s', cleanup_exc)
+                if app.testing:
+                    try:
+                        adapter.delete_blob(stale_keys)
+                    except Exception as cleanup_exc:
+                        logger.debug('Old blob cleanup skipped: %s', cleanup_exc)
+                else:
+                    def _cleanup_old(keys_to_delete: list[str]):
+                        try:
+                            adapter.delete_blob(keys_to_delete)
+                        except Exception as cleanup_exc:
+                            logger.debug('Async blob cleanup skipped: %s', cleanup_exc)
+
+                    threading.Thread(target=_cleanup_old, args=(stale_keys,), daemon=True).start()
         except Exception as exc:
             logger.error('Failed to upload SQLite snapshot to Vercel Blob: %s', exc)
 
@@ -177,7 +207,8 @@ def register_blob_sync(app: Flask, db) -> None:
         if not is_blob_sync_active(app):
             return None
         if request.path.startswith('/api/') or request.path == '/health':
-            pull_latest_snapshot(app, db)
+            is_ro = request.method in ('GET', 'HEAD', 'OPTIONS')
+            pull_latest_snapshot(app, db, is_read_only=is_ro)
         return None
 
     @app.after_request

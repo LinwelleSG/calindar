@@ -1,5 +1,5 @@
 from datetime import datetime, timedelta
-from flask import g, jsonify, request
+from flask import current_app, g, jsonify, request
 from app import socketio
 from app.models import (
     Calendar,
@@ -16,6 +16,7 @@ from app.push_service import (
     local_to_utc_naive,
     notify_partners_activity,
     notify_partners_event_added,
+    run_parallel_side_effects,
     schedule_event_reminder,
     schedule_note_reminder,
 )
@@ -223,6 +224,23 @@ def create_event():
     if chron_err:
         return jsonify({'error': chron_err}), 400
 
+    # Rapid double-click / network-retry deduplication shield (works across serverless instances!)
+    recent_cutoff = utcnow_naive() - timedelta(seconds=30)
+    duplicate_recent = (
+        Event.query.filter(
+            Event.calendar_id == calendar_id,
+            Event.created_by_id == user.id,
+            Event.title == title[:200],
+            Event.start_time == start_time,
+            Event.end_time == end_time,
+            Event.created_at >= recent_cutoff,
+        )
+        .order_by(Event.id.desc())
+        .first()
+    )
+    if duplicate_recent is not None:
+        return jsonify({**duplicate_recent.to_dict(), 'deduplicated': True}), 200
+
     event = Event(
         calendar_id=calendar_id,
         created_by_id=user.id,
@@ -241,10 +259,24 @@ def create_event():
     db.session.add(event)
     db.session.commit()
 
-    notify_partners_event_added(event, actor_id=user.id, actor_display_name=user.display_name)
-    schedule_event_reminder(event)
-
     payload = event.to_dict()
+    ev_id = event.id
+    app_obj = current_app._get_current_object()
+    actor_id = user.id
+    actor_name = user.display_name
+
+    def _push_partner():
+        ev_ref = db.session.get(Event, ev_id)
+        if ev_ref:
+            notify_partners_event_added(ev_ref, actor_id=actor_id, actor_display_name=actor_name, app=app_obj)
+
+    def _arm_reminder():
+        ev_ref = db.session.get(Event, ev_id)
+        if ev_ref:
+            schedule_event_reminder(ev_ref, app=app_obj)
+
+    run_parallel_side_effects(app_obj, _push_partner, _arm_reminder)
+
     socketio.emit(
         'event_created',
         {'event': payload, 'actor_id': user.id, 'actor_name': user.display_name},
@@ -363,7 +395,6 @@ def update_event(event_id: int):
     event.updated_at = utcnow_naive()
     db.session.commit()
 
-    schedule_event_reminder(event)
     cal = db.session.get(Calendar, event.calendar_id)
     cal_emoji = cal.emoji if cal and cal.emoji else '🗓️'
     cal_name = cal.name if cal else 'Shared Calendar'
@@ -372,17 +403,32 @@ def update_event(event_id: int):
         if event.all_day
         else f'{event.start_time.strftime("%b %d, %I:%M %p").lstrip("0")}'
     )
-    notify_partners_activity(
-        calendar_id=event.calendar_id,
-        actor_id=user.id,
-        title=f'{cal_emoji} {user.display_name} updated "{event.title}"',
-        body=f'{when_label} · {cal_name}',
-        tag=f'calindar-partner-upd-ev-{event.id}',
-        kind='partner_event_updated',
-        extra={'event_id': event.id},
-    )
-
     payload = event.to_dict()
+    ev_id = event.id
+    ev_cal_id = event.calendar_id
+    ev_title = event.title
+    actor_id = user.id
+    actor_name = user.display_name
+    app_obj = current_app._get_current_object()
+
+    def _arm_upd_reminder():
+        ev_ref = db.session.get(Event, ev_id)
+        if ev_ref:
+            schedule_event_reminder(ev_ref, app=app_obj)
+
+    def _push_upd_partner():
+        notify_partners_activity(
+            calendar_id=ev_cal_id,
+            actor_id=actor_id,
+            title=f'{cal_emoji} {actor_name} updated "{ev_title}"',
+            body=f'{when_label} · {cal_name}',
+            tag=f'calindar-partner-upd-ev-{ev_id}',
+            kind='partner_event_updated',
+            extra={'event_id': ev_id},
+            app=app_obj,
+        )
+
+    run_parallel_side_effects(app_obj, _arm_upd_reminder, _push_upd_partner)
     if old_calendar_id != event.calendar_id:
         socketio.emit(
             'event_deleted',
@@ -506,6 +552,22 @@ def create_note(calendar_id: int):
         if due_utc < utcnow_naive() - timedelta(seconds=5):
             return jsonify({'error': 'Reminder alert time must be in the future'}), 400
 
+    recent_cutoff = utcnow_naive() - timedelta(seconds=30)
+    dup_note = (
+        SharedNote.query.filter(
+            SharedNote.calendar_id == calendar_id,
+            SharedNote.created_by_id == user.id,
+            SharedNote.text == text[:280],
+            SharedNote.due_at == due_at,
+            SharedNote.completed.is_(False),
+            SharedNote.created_at >= recent_cutoff,
+        )
+        .order_by(SharedNote.id.desc())
+        .first()
+    )
+    if dup_note is not None:
+        return jsonify({**dup_note.to_dict(), 'deduplicated': True}), 200
+
     note = SharedNote(
         calendar_id=calendar_id,
         created_by_id=user.id,
@@ -516,20 +578,33 @@ def create_note(calendar_id: int):
     db.session.add(note)
     db.session.commit()
 
-    schedule_note_reminder(note)
+    payload = note.to_dict()
+    note_id_val = note.id
+    note_txt = note.text
     cal_emoji = cal.emoji if cal and cal.emoji else '📝'
     cal_name = cal.name if cal else 'Shared Calendar'
-    notify_partners_activity(
-        calendar_id=calendar_id,
-        actor_id=user.id,
-        title=f'{cal_emoji} {user.display_name} added a reminder',
-        body=f'"{note.text}" · {cal_name}',
-        tag=f'calindar-partner-note-{note.id}',
-        kind='partner_note_created',
-        extra={'note_id': note.id},
-    )
+    actor_id = user.id
+    actor_name = user.display_name
+    app_obj = current_app._get_current_object()
 
-    payload = note.to_dict()
+    def _arm_note_rem():
+        n_ref = db.session.get(SharedNote, note_id_val)
+        if n_ref:
+            schedule_note_reminder(n_ref, app=app_obj)
+
+    def _push_note_partner():
+        notify_partners_activity(
+            calendar_id=calendar_id,
+            actor_id=actor_id,
+            title=f'{cal_emoji} {actor_name} added a reminder',
+            body=f'"{note_txt}" · {cal_name}',
+            tag=f'calindar-partner-note-{note_id_val}',
+            kind='partner_note_created',
+            extra={'note_id': note_id_val},
+            app=app_obj,
+        )
+
+    run_parallel_side_effects(app_obj, _arm_note_rem, _push_note_partner)
     socketio.emit(
         'note_created',
         {'note': payload, 'actor_id': user.id, 'actor_name': user.display_name},

@@ -100,7 +100,7 @@
                         <input type="password" id="loginPassword" name="password" placeholder="Enter your password" required autocomplete="current-password">
                     </div>
                     <div id="loginError" class="form-error" hidden></div>
-                    <button type="submit" class="btn btn-primary btn-block btn-lg">
+                    <button type="submit" id="loginSubmitBtn" class="btn btn-primary btn-block btn-lg">
                         <span>Sign In</span>
                         <i class="fa-solid fa-arrow-right"></i>
                     </button>
@@ -133,7 +133,7 @@
                         </div>
                     </div>
                     <div id="registerError" class="form-error" hidden></div>
-                    <button type="submit" class="btn btn-primary btn-block btn-lg">
+                    <button type="submit" id="registerSubmitBtn" class="btn btn-primary btn-block btn-lg">
                         <span>Create Account</span>
                         <i class="fa-solid fa-sparkles"></i>
                     </button>
@@ -187,6 +187,16 @@
                     <i class="fa-solid fa-plus"></i>
                     <span>New Event</span>
                     <kbd class="kbd-hint desktop-only">N</kbd>
+                </button>
+                <button type="button" id="openImportModalSidebarBtn" class="ai-import-sidebar-card" title="Upload a schedule photo or PDF to auto-add shifts">
+                    <span class="ai-import-card-icon"><i class="fa-solid fa-wand-magic-sparkles"></i></span>
+                    <span class="ai-import-card-copy">
+                        <span class="ai-import-card-title">
+                            <strong>AI Schedule Import</strong>
+                            <span class="ai-new-badge">NEW</span>
+                        </span>
+                        <small>Upload a roster photo or PDF</small>
+                    </span>
                 </button>
             </div>
 
@@ -312,6 +322,12 @@
                     </div>
 
                     <div class="toolbar-right">
+                        <button type="button" id="openImportModalToolbarBtn" class="btn btn-ai-spotlight btn-sm" title="Upload a schedule photo or PDF — AI extracts your shifts automatically">
+                            <i class="fa-solid fa-wand-magic-sparkles"></i>
+                            <span>AI Import</span>
+                            <span class="ai-spotlight-tag">NEW</span>
+                        </button>
+
                         <div class="search-box">
                             <i class="fa-solid fa-magnifying-glass"></i>
                             <input type="search" id="searchInput" placeholder="Search..." aria-label="Search events">
@@ -346,6 +362,26 @@
                     <div id="syncStatusBadge" class="sync-badge" title="Real-time WebSocket connection">
                         <span class="status-dot live"></span>
                         <span id="syncStatusText">Live</span>
+                    </div>
+                </div>
+
+                <!-- AI Schedule Import Discovery Banner -->
+                <div id="aiImportPromoBanner" class="ai-promo-banner" hidden>
+                    <div class="ai-promo-copy">
+                        <span class="ai-promo-icon"><i class="fa-solid fa-wand-magic-sparkles"></i></span>
+                        <div>
+                            <strong>Have a work roster or class schedule?</strong>
+                            <span>Upload a photo or PDF — AI finds your name and adds your upcoming shifts in seconds.</span>
+                        </div>
+                    </div>
+                    <div class="ai-promo-actions">
+                        <button type="button" id="aiPromoTryBtn" class="btn btn-ai-spotlight btn-sm">
+                            <i class="fa-solid fa-cloud-arrow-up"></i>
+                            <span>Try AI Import</span>
+                        </button>
+                        <button type="button" id="aiPromoDismissBtn" class="icon-btn-sm" aria-label="Dismiss AI import tip">
+                            <i class="fa-solid fa-xmark"></i>
+                        </button>
                     </div>
                 </div>
 
@@ -410,7 +446,7 @@
                         <button type="button" id="toggleNoteDueBtn" class="icon-btn-sm" title="Set optional reminder time">
                             <i class="fa-regular fa-clock"></i>
                         </button>
-                        <button type="submit" class="btn btn-primary btn-sm" aria-label="Add reminder">
+                        <button type="submit" id="quickNoteSubmitBtn" class="btn btn-primary btn-sm" aria-label="Add reminder">
                             <i class="fa-solid fa-plus"></i>
                         </button>
                     </div>
@@ -560,7 +596,7 @@
                 <div id="joinPreviewBox" class="join-preview" hidden></div>
                 <div class="modal-foot">
                     <button type="button" class="btn btn-subtle" data-close="joinModal">Cancel</button>
-                    <button type="submit" class="btn btn-primary">
+                    <button type="submit" id="joinSubmitBtn" class="btn btn-primary">
                         <i class="fa-solid fa-user-group"></i> Join Calendar
                     </button>
                 </div>
@@ -617,9 +653,14 @@
             <div class="sheet-grabber" aria-hidden="true"></div>
             <div class="modal-head">
                 <h3 id="eventModalTitle">New Event</h3>
-                <button type="button" class="icon-btn modal-close-btn" data-close="eventModal">
-                    <i class="fa-solid fa-xmark"></i>
-                </button>
+                <div class="modal-head-actions">
+                    <button type="button" id="switchToImportFromEventBtn" class="chip-action" title="Import schedule from image or PDF">
+                        <i class="fa-solid fa-wand-magic-sparkles"></i> Import Photo / PDF
+                    </button>
+                    <button type="button" class="icon-btn modal-close-btn" data-close="eventModal">
+                        <i class="fa-solid fa-xmark"></i>
+                    </button>
+                </div>
             </div>
             <form id="eventForm" class="modal-body">
                 <input type="hidden" id="eventFormId">
@@ -769,7 +810,7 @@
                 </details>
                 <div class="modal-foot">
                     <button type="button" class="btn btn-subtle" data-close="profileModal">Cancel</button>
-                    <button type="submit" class="btn btn-primary">Save Profile</button>
+                    <button type="submit" id="profileSubmitBtn" class="btn btn-primary">Save Profile</button>
                 </div>
             </form>
         </div>
@@ -830,6 +871,194 @@
                 </ol>
                 <div class="modal-foot">
                     <button type="button" class="btn btn-primary btn-block" data-close="iosInstallModal">Got It</button>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <!-- AI Schedule Image & PDF Import Modal -->
+    <div id="importScheduleModal" class="modal-backdrop" hidden>
+        <div class="modal-card modal-card-xl" role="dialog" aria-modal="true" aria-labelledby="importModalTitle">
+            <div class="sheet-grabber" aria-hidden="true"></div>
+            <div class="modal-head">
+                <div class="import-modal-title-wrap">
+                    <h3 id="importModalTitle">Import Schedule with AI</h3>
+                    <button type="button" id="toggleAiKeyConfigBtn" class="ai-engine-pill" title="Configure Google Gemini API Key">
+                        <i class="fa-solid fa-sparkles"></i>
+                        <span id="aiEngineStatusText">Gemini AI</span>
+                    </button>
+                </div>
+                <button type="button" class="icon-btn modal-close-btn" data-close="importScheduleModal">
+                    <i class="fa-solid fa-xmark"></i>
+                </button>
+            </div>
+
+            <div class="modal-body import-modal-body">
+                <!-- One-time / Optional Gemini API Key Setup Card -->
+                <div id="importAiKeyBox" class="import-ai-key-box" hidden>
+                    <div class="import-ai-key-head">
+                        <div>
+                            <strong><i class="fa-solid fa-key"></i> Connect Google Gemini AI</strong>
+                            <p>Paste an API key from <a href="https://aistudio.google.com/apikey" target="_blank" rel="noopener noreferrer">Google AI Studio</a> (or set <code>GEMINI_API_KEY</code> in <code>.env</code>) to analyze schedule photos &amp; PDFs.</p>
+                        </div>
+                    </div>
+                    <div class="import-ai-key-row">
+                        <input type="password" id="importGeminiKeyInput" placeholder="Paste Gemini API key (e.g. AIzaSy...)" autocomplete="off" spellcheck="false">
+                        <button type="button" id="saveGeminiKeyBtn" class="btn btn-primary btn-sm">
+                            <i class="fa-solid fa-check"></i> Save Key
+                        </button>
+                    </div>
+                </div>
+
+                <!-- Saved / Stored Schedule Documents Bar -->
+                <div id="storedImportsBar" class="stored-imports-bar" hidden>
+                    <div class="stored-imports-left">
+                        <label for="storedImportsSelect" class="space-label">Stored Schedules</label>
+                        <select id="storedImportsSelect" aria-label="Select a stored schedule image or PDF"></select>
+                    </div>
+                    <div class="stored-imports-actions">
+                        <button type="button" id="uploadAnotherDocBtn" class="btn btn-subtle btn-sm">
+                            <i class="fa-solid fa-cloud-arrow-up"></i> Upload New
+                        </button>
+                        <button type="button" id="deleteStoredDocBtn" class="icon-btn-sm danger-icon" title="Delete stored file">
+                            <i class="fa-regular fa-trash-can"></i>
+                        </button>
+                    </div>
+                </div>
+
+                <!-- Drag & Drop / File Upload Zone -->
+                <div id="importDropzoneWrap">
+                    <label for="importFileInput" id="importDropzone" class="import-dropzone">
+                        <input type="file" id="importFileInput" accept=".jpg,.jpeg,.png,.webp,.pdf,image/jpeg,image/png,image/webp,application/pdf" hidden>
+                        <div id="importDropzoneIdle" class="import-dropzone-content">
+                            <span class="import-dropzone-icon"><i class="fa-solid fa-file-circle-plus"></i></span>
+                            <strong>Upload or Drop Schedule Image / PDF</strong>
+                            <span>Supports photographed duty rosters, shift tables &amp; PDFs (JPG, PNG, WEBP, PDF up to 15 MB)</span>
+                            <span class="btn btn-primary btn-sm import-choose-pill">
+                                <i class="fa-solid fa-upload"></i> Choose Image or PDF
+                            </span>
+                        </div>
+                        <div id="importDropzoneBusy" class="import-dropzone-content" hidden>
+                            <span class="import-spinner"><i class="fa-solid fa-circle-notch fa-spin"></i></span>
+                            <strong id="importBusyTitle">Storing file &amp; collecting names with AI...</strong>
+                            <span id="importBusySub">Reading header dates, shift legend, and staff rows</span>
+                        </div>
+                    </label>
+                </div>
+
+                <!-- Error / Notice Banner -->
+                <div id="importErrorBox" class="form-error" hidden></div>
+
+                <!-- Analyzed Document Split Workspace -->
+                <div id="importAnalyzedWorkspace" class="import-workspace-grid" hidden>
+                    <!-- Left Column: Stored File Preview & Detected Legend -->
+                    <div class="import-doc-pane">
+                        <div class="import-preview-card">
+                            <div class="import-preview-toolbar">
+                                <span id="importFileNameBadge" class="import-file-badge">schedule.jpg</span>
+                                <div class="import-preview-links">
+                                    <button type="button" id="reanalyzeDocBtn" class="chip-action" title="Re-run AI scan on document">
+                                        <i class="fa-solid fa-rotate"></i> Re-scan
+                                    </button>
+                                    <a id="importOpenRawLink" href="#" target="_blank" rel="noopener noreferrer" class="chip-action">
+                                        <i class="fa-solid fa-arrow-up-right-from-square"></i> Full View
+                                    </a>
+                                </div>
+                            </div>
+                            <div class="import-media-box">
+                                <img id="importImagePreview" alt="Uploaded schedule preview" hidden>
+                                <iframe id="importPdfPreview" title="Uploaded PDF schedule preview" hidden></iframe>
+                            </div>
+                        </div>
+
+                        <div id="importMetaCard" class="import-meta-card">
+                            <div class="import-doc-headings">
+                                <strong id="importDocTitleText">Detected Schedule</strong>
+                                <span id="importDocPeriodText" class="import-period-pill" hidden></span>
+                            </div>
+                            <p id="importDocUnitText" class="import-unit-text" hidden></p>
+                            <div id="importLegendWrap" class="import-legend-wrap" hidden>
+                                <span class="space-label">Detected Shift Legend</span>
+                                <div id="importLegendList" class="import-legend-list"></div>
+                            </div>
+                        </div>
+                    </div>
+
+                    <!-- Right Column: Name Dropdown + Schedule Preview + Commit -->
+                    <div class="import-control-pane">
+                        <div class="field import-person-field">
+                            <div class="import-person-label-row">
+                                <label for="importPersonSelect">1. Choose Name on Schedule</label>
+                                <span id="importNamesCountBadge" class="import-count-chip">0 names</span>
+                            </div>
+                            <div class="import-person-select-row">
+                                <select id="importPersonSelect"></select>
+                                <button type="button" id="rescanPersonBtn" class="btn btn-subtle btn-sm" title="Re-verify selected person's shifts" hidden>
+                                    <i class="fa-solid fa-arrows-rotate"></i>
+                                </button>
+                            </div>
+                        </div>
+
+                        <!-- Loading indicator while extracting a person's row -->
+                        <div id="importPersonLoading" class="import-person-loading" hidden>
+                            <i class="fa-solid fa-circle-notch fa-spin"></i>
+                            <span id="importPersonLoadingText">Extracting shifts for selected person...</span>
+                        </div>
+
+                        <!-- Prompt before a name is selected -->
+                        <div id="importSelectNamePrompt" class="import-empty-step">
+                            <i class="fa-regular fa-hand-pointer"></i>
+                            <p>Select a name from the dropdown above to extract their active work shifts.</p>
+                        </div>
+
+                        <!-- Person's Extracted Shifts & Import Settings -->
+                        <div id="importPersonResultBox" class="import-person-result" hidden>
+                            <div class="import-summary-header">
+                                <div id="importSummaryPills" class="import-summary-pills"></div>
+                                <label class="import-hide-skipped-toggle">
+                                    <input type="checkbox" id="importHideSkippedCheck">
+                                    <span>Hide skipped</span>
+                                </label>
+                            </div>
+
+                            <div id="importEntriesList" class="import-entries-list"></div>
+
+                            <div class="import-commit-settings">
+                                <div class="field-row">
+                                    <div class="field">
+                                        <label for="importTargetCalSelect">2. Add to Calendar</label>
+                                        <select id="importTargetCalSelect"></select>
+                                    </div>
+                                    <div class="field">
+                                        <label for="importReminderSelect">3. Reminder Alert</label>
+                                        <select id="importReminderSelect">
+                                            <option value="-1">No reminder</option>
+                                            <option value="0">At time of shift</option>
+                                            <option value="5">5 minutes before</option>
+                                            <option value="15">15 minutes before</option>
+                                            <option value="30" selected>30 minutes before</option>
+                                            <option value="60">1 hour before</option>
+                                            <option value="120">2 hours before</option>
+                                            <option value="1440">1 day before</option>
+                                        </select>
+                                    </div>
+                                </div>
+
+                                <label class="switch-label import-prefix-toggle" for="importIncludeNameCheck">
+                                    <input type="checkbox" id="importIncludeNameCheck" checked>
+                                    <span>Include selected person's first name in event titles</span>
+                                </label>
+                            </div>
+
+                            <div class="modal-foot">
+                                <button type="button" class="btn btn-subtle" data-close="importScheduleModal">Cancel</button>
+                                <button type="button" id="commitImportBtn" class="btn btn-primary">
+                                    <i class="fa-solid fa-calendar-check"></i>
+                                    <span id="commitImportBtnText">Add Upcoming Shifts</span>
+                                </button>
+                            </div>
+                        </div>
+                    </div>
                 </div>
             </div>
         </div>

@@ -11,6 +11,7 @@ from app.models import (
     db,
     format_share_code,
     normalize_share_code,
+    utcnow_naive,
 )
 from app.socket_events import get_online_user_ids
 from app.push_service import maybe_sweep_on_request, notify_partners_activity
@@ -118,6 +119,22 @@ def create_calendar():
     emoji = (data.get('emoji') or '💑').strip()
     if emoji not in CALENDAR_EMOJIS:
         emoji = '💑'
+
+    recent_cutoff = utcnow_naive() - timedelta(seconds=30)
+    recent_dup = (
+        Calendar.query.join(UserCalendar, UserCalendar.calendar_id == Calendar.id)
+        .filter(
+            UserCalendar.user_id == user.id,
+            UserCalendar.is_owner.is_(True),
+            Calendar.name == name,
+            Calendar.emoji == emoji,
+            Calendar.created_at >= recent_cutoff,
+        )
+        .order_by(Calendar.id.desc())
+        .first()
+    )
+    if recent_dup is not None:
+        return jsonify({**_serialize_calendar(recent_dup, user.id), 'deduplicated': True}), 200
 
     calendar = Calendar(name=name, description=description, color=color, emoji=emoji)
     db.session.add(calendar)

@@ -1,5 +1,5 @@
-const SHELL_CACHE = 'calindar-shell-v9';
-const RUNTIME_CACHE = 'calindar-runtime-v9';
+const SHELL_CACHE = 'calindar-shell-v12';
+const RUNTIME_CACHE = 'calindar-runtime-v12';
 
 const PRECACHE_URLS = [
     '/',

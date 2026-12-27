@@ -153,9 +153,9 @@
     function formatShortTime(d) {
         const h = d.getHours();
         const m = d.getMinutes();
-        const ampm = h >= 12 ? 'p' : 'a';
+        const ampm = h >= 12 ? 'PM' : 'AM';
         const h12 = h % 12 || 12;
-        return m === 0 ? `${h12}${ampm}` : `${h12}:${pad2(m)}${ampm}`;
+        return m === 0 ? `${h12} ${ampm}` : `${h12}:${pad2(m)} ${ampm}`;
     }
 
     function formatReadableTime(d) {
@@ -247,6 +247,17 @@
 
             this.deferredInstallPrompt = null;
             this.pendingShortcutAction = null;
+
+            this.importAiStatus = { configured: false, key_hint: '', model: 'gemini-3.5-flash-lite' };
+            this.storedImportDocs = [];
+            this.activeImportDoc = null;
+            this.activePersonExtraction = null;
+            this.selectedImportEntryKeys = new Set();
+
+            this.pendingLocks = new Set();
+            this._tempIdCounter = -1;
+            this.optimisticDeletedEventIds = new Set();
+            this.optimisticDeletedNoteIds = new Set();
 
             this.initTheme();
             this.initServiceWorkerMessages();
@@ -976,17 +987,55 @@
         // API Helper
         // ---------------------------------------------------------------------
 
+        async runLocked(lockKey, btnEl, busyLabel, fn) {
+            if (this.pendingLocks.has(lockKey)) {
+                return undefined;
+            }
+            this.pendingLocks.add(lockKey);
+            let prevHtml = null;
+            let prevDisabled = false;
+            if (btnEl) {
+                prevHtml = btnEl.innerHTML;
+                prevDisabled = btnEl.disabled;
+                btnEl.disabled = true;
+                btnEl.classList.add('is-busy');
+                btnEl.setAttribute('aria-busy', 'true');
+                if (busyLabel !== null) {
+                    btnEl.innerHTML = busyLabel
+                        ? `<i class="fa-solid fa-circle-notch fa-spin"></i> <span>${escapeHtml(busyLabel)}</span>`
+                        : `<i class="fa-solid fa-circle-notch fa-spin"></i>`;
+                }
+            }
+            try {
+                return await fn();
+            } finally {
+                this.pendingLocks.delete(lockKey);
+                if (btnEl) {
+                    btnEl.classList.remove('is-busy');
+                    btnEl.removeAttribute('aria-busy');
+                    if (prevHtml !== null) {
+                        btnEl.innerHTML = prevHtml;
+                    }
+                    btnEl.disabled = prevDisabled;
+                }
+            }
+        }
+
         async api(url, options = {}) {
+            const isFormData = (typeof FormData !== 'undefined') && (options.body instanceof FormData);
+            const headers = {
+                'X-Requested-With': 'CalindarPWA',
+                ...(options.headers || {}),
+            };
+            if (!isFormData && !headers['Content-Type']) {
+                headers['Content-Type'] = 'application/json';
+            }
             const opts = {
                 credentials: 'same-origin',
-                headers: {
-                    'Content-Type': 'application/json',
-                    'X-Requested-With': 'CalindarPWA',
-                    ...(options.headers || {}),
-                },
                 ...options,
+                headers,
             };
-            if (opts.body && typeof opts.body !== 'string') {
+            if (opts.body && !isFormData && typeof opts.body !== 'string') {
                 opts.body = JSON.stringify(opts.body);
             }
             const res = await fetch(url, opts);
@@ -997,7 +1046,7 @@
             }
             if (!res.ok) {
                 const msg = (data && data.error) ? data.error : `Request failed (${res.status})`;
-                if (res.status === 401 && this.user && !url.startsWith('/api/auth/')) {
+                if (res.status === 401 && this.user && !url.startsWith('/api/auth/') && !url.startsWith('/api/imports/')) {
                     this.user = null;
                     localStorage.removeItem('calindar_last_user');
                     this.closeAllModals();
@@ -1005,6 +1054,7 @@
                 }
                 const err = new Error(msg);
                 err.status = res.status;
+                err.payload = data;
                 throw err;
             }
             return data;
@@ -1067,19 +1117,22 @@
             errBox.hidden = true;
             const username = document.getElementById('loginUsername').value.trim();
             const password = document.getElementById('loginPassword').value;
+            const btn = document.getElementById('loginSubmitBtn');
 
-            try {
-                const res = await this.api('/api/auth/login', {
-                    method: 'POST',
-                    body: { username, password },
-                });
-                document.getElementById('loginForm').reset();
-                await this.enterWorkspace(res.user);
-                this.toast(`Welcome back, ${res.user.display_name}!`, 'success');
-            } catch (err) {
-                errBox.textContent = err.message;
-                errBox.hidden = false;
-            }
+            await this.runLocked('auth_login', btn, 'Signing in...', async () => {
+                try {
+                    const res = await this.api('/api/auth/login', {
+                        method: 'POST',
+                        body: { username, password },
+                    });
+                    document.getElementById('loginForm').reset();
+                    await this.enterWorkspace(res.user);
+                    this.toast(`Welcome back, ${res.user.display_name}!`, 'success');
+                } catch (err) {
+                    errBox.textContent = err.message;
+                    errBox.hidden = false;
+                }
+            });
         }
 
         async handleRegister(e) {
@@ -1092,20 +1145,23 @@
             const password = document.getElementById('regPassword').value;
             const selectedSwatch = document.querySelector('#regColorSwatches .swatch.selected');
             const avatar_color = selectedSwatch ? selectedSwatch.dataset.color : '#C86D51';
+            const btn = document.getElementById('registerSubmitBtn');
 
-            try {
-                const res = await this.api('/api/auth/register', {
-                    method: 'POST',
-                    body: { username, display_name, password, avatar_color },
-                });
-                document.getElementById('registerForm').reset();
-                document.getElementById('usernameHint').textContent = '';
-                await this.enterWorkspace(res.user);
-                this.toast(`Welcome to Calindar, ${res.user.display_name}!`, 'success');
-            } catch (err) {
-                errBox.textContent = err.message;
-                errBox.hidden = false;
-            }
+            await this.runLocked('auth_register', btn, 'Creating account...', async () => {
+                try {
+                    const res = await this.api('/api/auth/register', {
+                        method: 'POST',
+                        body: { username, display_name, password, avatar_color },
+                    });
+                    document.getElementById('registerForm').reset();
+                    document.getElementById('usernameHint').textContent = '';
+                    await this.enterWorkspace(res.user);
+                    this.toast(`Welcome to Calindar, ${res.user.display_name}!`, 'success');
+                } catch (err) {
+                    errBox.textContent = err.message;
+                    errBox.hidden = false;
+                }
+            });
         }
 
         async checkRegUsername() {
@@ -1154,6 +1210,10 @@
             this.knownEventIds.clear();
             this.initializedKnownEvents = false;
             this.seenPartnerEventNotifs.clear();
+            this.storedImportDocs = [];
+            this.activeImportDoc = null;
+            this.activePersonExtraction = null;
+            this.selectedImportEntryKeys.clear();
             this.closeMobileDrawers();
             this.showAuthView();
             this.toast('Signed out', 'info');
@@ -1218,11 +1278,15 @@
         }
 
         async refreshAllData() {
+            const pendingOptimisticEvents = this.events.filter(e => e._optimistic);
+            const pendingOptimisticNotes = this.notes.filter(n => n._optimistic);
             try {
                 const bundle = await this.api('/api/workspace');
                 this.calendars = bundle.calendars || [];
-                this.events = bundle.events || [];
-                this.notes = bundle.notes || [];
+                const serverEvents = (bundle.events || []).filter(e => !this.optimisticDeletedEventIds.has(e.id));
+                const serverNotes = (bundle.notes || []).filter(n => !this.optimisticDeletedNoteIds.has(n.id));
+                this.events = [...serverEvents, ...pendingOptimisticEvents];
+                this.notes = [...pendingOptimisticNotes, ...serverNotes];
                 if (bundle.vapid_public_key) {
                     this.vapidPublicKey = bundle.vapid_public_key;
                 }
@@ -1313,6 +1377,7 @@
 
             this.pollSyncTimer = setInterval(() => {
                 if (!this.user || !navigator.onLine || document.visibilityState !== 'visible') return;
+                if (this.pendingLocks.size > 0) return;
                 if (document.querySelector('.modal-backdrop:not([hidden])')) return;
                 this.refreshAllData().catch(() => {});
             }, 10000);
@@ -1559,6 +1624,14 @@
             }
             this.renderInspector();
             this.updatePushPromptBanner();
+            this.updateAiPromoBanner();
+        }
+
+        updateAiPromoBanner() {
+            const banner = document.getElementById('aiImportPromoBanner');
+            if (!banner) return;
+            const dismissed = localStorage.getItem('calindar_ai_promo_dismissed') === '1';
+            banner.hidden = dismissed || this.calendars.length === 0;
         }
 
         renderSidebar() {
@@ -2163,34 +2236,41 @@
             const description = document.getElementById('calFormDesc').value.trim();
             const emoji = document.querySelector('#calEmojiPicker .emoji-opt.selected')?.dataset.emoji || '💑';
             const color = document.querySelector('#calColorSwatches .swatch.selected')?.dataset.color || '#C86D51';
+            const btn = document.getElementById('calFormSubmitBtn');
 
-            try {
-                if (idVal) {
-                    const updated = await this.api(`/api/calendars/${idVal}`, {
-                        method: 'PATCH',
-                        body: { name, description, emoji, color },
-                    });
-                    const idx = this.calendars.findIndex(c => c.id === updated.id);
-                    if (idx >= 0) this.calendars[idx] = updated;
-                    this.closeModal('calendarModal');
-                    await this.refreshAllData();
-                    this.toast('Calendar updated', 'success');
-                } else {
-                    const created = await this.api('/api/calendars', {
-                        method: 'POST',
-                        body: { name, description, emoji, color },
-                    });
-                    this.calendars.push(created);
-                    this.activeCalendarId = created.id;
-                    this.closeModal('calendarModal');
-                    if (this.socket) this.socket.emit('sync_rooms');
-                    this.saveOfflineSnapshot();
-                    this.renderEverything();
-                    this.toast(`Created "${created.name}" — share code ${created.formatted_share_code}`, 'success');
+            await this.runLocked('calendar_form', btn, idVal ? 'Saving...' : 'Creating...', async () => {
+                try {
+                    if (idVal) {
+                        const updated = await this.api(`/api/calendars/${idVal}`, {
+                            method: 'PATCH',
+                            body: { name, description, emoji, color },
+                        });
+                        const idx = this.calendars.findIndex(c => c.id === updated.id);
+                        if (idx >= 0) this.calendars[idx] = updated;
+                        this.closeModal('calendarModal');
+                        this.saveOfflineSnapshot();
+                        this.renderEverything();
+                        this.toast('Calendar updated', 'success');
+                        this.refreshAllData().catch(() => {});
+                    } else {
+                        const created = await this.api('/api/calendars', {
+                            method: 'POST',
+                            body: { name, description, emoji, color },
+                        });
+                        const existingIdx = this.calendars.findIndex(c => c.id === created.id);
+                        if (existingIdx >= 0) this.calendars[existingIdx] = created;
+                        else this.calendars.push(created);
+                        this.activeCalendarId = created.id;
+                        this.closeModal('calendarModal');
+                        if (this.socket) this.socket.emit('sync_rooms');
+                        this.saveOfflineSnapshot();
+                        this.renderEverything();
+                        this.toast(`Created "${created.name}" — share code ${created.formatted_share_code}`, 'success');
+                    }
+                } catch (err) {
+                    this.toast(err.message, 'error');
                 }
-            } catch (err) {
-                this.toast(err.message, 'error');
-            }
+            });
         }
 
         async handleRegenerateCode() {
@@ -2202,16 +2282,19 @@
             );
             if (!ok) return;
 
-            try {
-                const updated = await this.api(`/api/calendars/${cal.id}/regenerate-code`, { method: 'POST' });
-                const idx = this.calendars.findIndex(c => c.id === updated.id);
-                if (idx >= 0) this.calendars[idx] = updated;
-                this.saveOfflineSnapshot();
-                this.renderEverything();
-                this.toast(`New share code: ${updated.formatted_share_code}`, 'success');
-            } catch (err) {
-                this.toast(err.message, 'error');
-            }
+            const btn = document.getElementById('regenCodeBtn');
+            await this.runLocked('regen_code', btn, 'Generating...', async () => {
+                try {
+                    const updated = await this.api(`/api/calendars/${cal.id}/regenerate-code`, { method: 'POST' });
+                    const idx = this.calendars.findIndex(c => c.id === updated.id);
+                    if (idx >= 0) this.calendars[idx] = updated;
+                    this.saveOfflineSnapshot();
+                    this.renderEverything();
+                    this.toast(`New share code: ${updated.formatted_share_code}`, 'success');
+                } catch (err) {
+                    this.toast(err.message, 'error');
+                }
+            });
         }
 
         async handleDeleteCalendar() {
@@ -2223,15 +2306,18 @@
             );
             if (!ok) return;
 
-            try {
-                await this.api(`/api/calendars/${cal.id}`, { method: 'DELETE' });
-                this.closeModal('calendarModal');
-                await this.refreshAllData();
-                if (this.socket) this.socket.emit('sync_rooms');
-                this.toast(`Deleted "${cal.name}"`, 'info');
-            } catch (err) {
-                this.toast(err.message, 'error');
-            }
+            const btn = document.getElementById('deleteCalBtn');
+            await this.runLocked('delete_cal', btn, 'Deleting...', async () => {
+                try {
+                    await this.api(`/api/calendars/${cal.id}`, { method: 'DELETE' });
+                    this.closeModal('calendarModal');
+                    await this.refreshAllData();
+                    if (this.socket) this.socket.emit('sync_rooms');
+                    this.toast(`Deleted "${cal.name}"`, 'info');
+                } catch (err) {
+                    this.toast(err.message, 'error');
+                }
+            });
         }
 
         async handleLeaveCalendar() {
@@ -2245,15 +2331,18 @@
             );
             if (!ok) return;
 
-            try {
-                await this.api(`/api/calendars/${cal.id}/leave`, { method: 'DELETE' });
-                this.closeModal('calendarModal');
-                await this.refreshAllData();
-                if (this.socket) this.socket.emit('sync_rooms');
-                this.toast(`Left "${cal.name}"`, 'info');
-            } catch (err) {
-                this.toast(err.message, 'error');
-            }
+            const btn = document.getElementById('leaveCalBtn');
+            await this.runLocked('leave_cal', btn, 'Leaving...', async () => {
+                try {
+                    await this.api(`/api/calendars/${cal.id}/leave`, { method: 'DELETE' });
+                    this.closeModal('calendarModal');
+                    await this.refreshAllData();
+                    if (this.socket) this.socket.emit('sync_rooms');
+                    this.toast(`Left "${cal.name}"`, 'info');
+                } catch (err) {
+                    this.toast(err.message, 'error');
+                }
+            });
         }
 
         openJoinModal(prefillCode = '') {
@@ -2292,20 +2381,23 @@
             e.preventDefault();
             const code = document.getElementById('joinCodeInput').value.trim();
             if (!code) return;
+            const btn = document.getElementById('joinSubmitBtn');
 
-            try {
-                const res = await this.api('/api/calendars/join', {
-                    method: 'POST',
-                    body: { share_code: code },
-                });
-                this.closeModal('joinModal');
-                this.activeCalendarId = res.calendar.id;
-                await this.refreshAllData();
-                if (this.socket) this.socket.emit('sync_rooms');
-                this.toast(res.message, 'success');
-            } catch (err) {
-                this.toast(err.message, 'error');
-            }
+            await this.runLocked('join_cal', btn, 'Joining...', async () => {
+                try {
+                    const res = await this.api('/api/calendars/join', {
+                        method: 'POST',
+                        body: { share_code: code },
+                    });
+                    this.closeModal('joinModal');
+                    this.activeCalendarId = res.calendar.id;
+                    await this.refreshAllData();
+                    if (this.socket) this.socket.emit('sync_rooms');
+                    this.toast(res.message, 'success');
+                } catch (err) {
+                    this.toast(err.message, 'error');
+                }
+            });
         }
 
         openShareModal() {
@@ -2709,6 +2801,8 @@
 
         async handleEventSubmit(e) {
             e.preventDefault();
+            if (this.pendingLocks.has('event_form')) return;
+
             const idVal = document.getElementById('eventFormId').value;
             const isEdit = Boolean(idVal);
             const title = document.getElementById('eventTitleInput').value.trim();
@@ -2776,15 +2870,6 @@
                 }
             }
 
-            // Ensure phone/browser Web Push subscription is registered BEFORE saving a reminded event
-            if (
-                reminder_minutes >= 0 &&
-                !this.pushSubscribedOnDevice &&
-                localStorage.getItem('calindar_notif_muted') !== '1'
-            ) {
-                await this.enablePushOnThisDevice({ silentIfUnsupported: true });
-            }
-
             const body = {
                 title,
                 calendar_id,
@@ -2800,26 +2885,98 @@
                 description,
             };
 
-            try {
-                if (idVal) {
-                    const updated = await this.api(`/api/events/${idVal}`, { method: 'PUT', body });
-                    this.upsertEventLocal(updated);
+            const calObj = this.calendars.find(c => c.id === calendar_id);
+            const submitBtn = document.getElementById('eventSubmitBtn');
+
+            await this.runLocked('event_form', submitBtn, isEdit ? 'Saving...' : 'Scheduling...', async () => {
+                if (isEdit) {
+                    const numId = Number(idVal);
+                    const prevSnapshot = this.events.find(ev => ev.id === numId);
+                    if (prevSnapshot) {
+                        this.upsertEventLocal({
+                            ...prevSnapshot,
+                            ...body,
+                            calendar_name: calObj?.name || prevSnapshot.calendar_name,
+                            calendar_color: calObj?.color || prevSnapshot.calendar_color,
+                            calendar_emoji: calObj?.emoji || prevSnapshot.calendar_emoji,
+                        });
+                    }
                     this.closeModal('eventModal');
-                    this.toast('Event updated', 'success');
+
+                    try {
+                        const updated = await this.api(`/api/events/${numId}`, { method: 'PUT', body });
+                        this.knownEventIds.add(updated.id);
+                        this.upsertEventLocal(updated);
+                        this.toast('Event updated', 'success');
+                    } catch (err) {
+                        if (prevSnapshot) this.upsertEventLocal(prevSnapshot);
+                        this.openModal('eventModal');
+                        this.toast(err.message, 'error');
+                        return;
+                    }
                 } else {
-                    const created = await this.api('/api/events', { method: 'POST', body });
-                    this.upsertEventLocal(created);
+                    const tempId = this._tempIdCounter--;
+                    const optimisticEvent = {
+                        id: tempId,
+                        _optimistic: true,
+                        calendar_id,
+                        created_by_id: this.user?.id || null,
+                        calendar_name: calObj?.name || '',
+                        calendar_color: calObj?.color || '#C86D51',
+                        calendar_emoji: calObj?.emoji || '💑',
+                        title,
+                        description,
+                        location,
+                        category,
+                        start_time,
+                        end_time,
+                        all_day,
+                        recurrence,
+                        recurrence_until: body.recurrence_until,
+                        reminder_minutes,
+                        tz_offset_minutes: body.tz_offset_minutes,
+                        creator: this.user ? {
+                            id: this.user.id,
+                            username: this.user.username,
+                            display_name: this.user.display_name,
+                            avatar_color: this.user.avatar_color,
+                        } : null,
+                    };
+
+                    // Close modal & paint event onto calendar IMMEDIATELY (0ms perceived delay, impossible to double-click!)
+                    this.upsertEventLocal(optimisticEvent);
                     this.closeModal('eventModal');
                     this.toast('Event scheduled!', 'success');
+
+                    try {
+                        const created = await this.api('/api/events', { method: 'POST', body });
+                        this.knownEventIds.add(created.id);
+                        this.events = this.events.filter(ev => ev.id !== tempId);
+                        this.upsertEventLocal(created);
+                    } catch (err) {
+                        this.removeEventLocal(tempId);
+                        this.openModal('eventModal');
+                        this.toast(err.message, 'error');
+                        return;
+                    }
                 }
-            } catch (err) {
-                this.toast(err.message, 'error');
-            }
+
+                // Quietly sync background push ONLY if permission is already granted (never block event creation!)
+                if (
+                    reminder_minutes >= 0 &&
+                    !this.pushSubscribedOnDevice &&
+                    localStorage.getItem('calindar_notif_muted') !== '1' &&
+                    ('Notification' in window) &&
+                    Notification.permission === 'granted'
+                ) {
+                    this.enablePushOnThisDevice({ silentIfUnsupported: true }).catch(() => {});
+                }
+            });
         }
 
         async handleDeleteEvent() {
             const idVal = Number(document.getElementById('eventFormId').value);
-            if (!idVal) return;
+            if (!idVal || this.pendingLocks.has('event_delete')) return;
             const ev = this.events.find(e => e.id === idVal);
             const ok = await this.confirmDialog(
                 'Delete Event?',
@@ -2827,14 +2984,23 @@
             );
             if (!ok) return;
 
-            try {
-                await this.api(`/api/events/${idVal}`, { method: 'DELETE' });
+            const delBtn = document.getElementById('deleteEventBtn');
+            await this.runLocked('event_delete', delBtn, 'Deleting...', async () => {
+                this.optimisticDeletedEventIds.add(idVal);
                 this.removeEventLocal(idVal);
                 this.closeModal('eventModal');
-                this.toast('Event deleted', 'info');
-            } catch (err) {
-                this.toast(err.message, 'error');
-            }
+
+                try {
+                    await this.api(`/api/events/${idVal}`, { method: 'DELETE' });
+                    this.toast('Event deleted', 'info');
+                } catch (err) {
+                    this.optimisticDeletedEventIds.delete(idVal);
+                    if (ev) this.upsertEventLocal(ev);
+                    this.toast(err.message, 'error');
+                } finally {
+                    this.optimisticDeletedEventIds.delete(idVal);
+                }
+            });
         }
 
         // ---------------------------------------------------------------------
@@ -2843,6 +3009,7 @@
 
         async handleAddNote(e) {
             e.preventDefault();
+            if (this.pendingLocks.has('note_add')) return;
             if (this.calendars.length === 0) {
                 this.toast('Create or join a calendar first', 'error');
                 return;
@@ -2856,14 +3023,6 @@
                 ? this.activeCalendarId
                 : Number(document.getElementById('quickNoteCalSelect').value || this.calendars[0].id);
 
-            if (
-                dueVal &&
-                !this.pushSubscribedOnDevice &&
-                localStorage.getItem('calindar_notif_muted') !== '1'
-            ) {
-                await this.enablePushOnThisDevice({ silentIfUnsupported: true });
-            }
-
             const dueIso = dueVal ? `${dueVal}:00` : null;
             if (dueIso) {
                 const dueDt = parseLocalISO(dueIso);
@@ -2876,65 +3035,158 @@
                 ? parseLocalISO(dueIso).getTimezoneOffset()
                 : new Date().getTimezoneOffset();
 
-            try {
-                const created = await this.api(`/api/calendars/${calId}/notes`, {
-                    method: 'POST',
-                    body: {
-                        text,
-                        due_at: dueIso,
-                        tz_offset_minutes: tzOffset,
-                    },
-                });
-                this.upsertNoteLocal(created);
+            const calObj = this.calendars.find(c => c.id === calId);
+            const submitBtn = document.getElementById('quickNoteSubmitBtn');
+            const tempId = this._tempIdCounter--;
+            const optimisticNote = {
+                id: tempId,
+                _optimistic: true,
+                calendar_id: calId,
+                created_by_id: this.user?.id || null,
+                calendar_name: calObj?.name || '',
+                calendar_color: calObj?.color || '#C86D51',
+                calendar_emoji: calObj?.emoji || '💑',
+                text,
+                due_at: dueIso,
+                tz_offset_minutes: tzOffset,
+                completed: false,
+                creator: this.user ? {
+                    id: this.user.id,
+                    username: this.user.username,
+                    display_name: this.user.display_name,
+                    avatar_color: this.user.avatar_color,
+                } : null,
+            };
+
+            await this.runLocked('note_add', submitBtn, '', async () => {
                 input.value = '';
                 document.getElementById('quickNoteDue').value = '';
                 document.getElementById('quickNoteOptions').hidden = true;
-            } catch (err) {
-                this.toast(err.message, 'error');
-            }
+                this.upsertNoteLocal(optimisticNote);
+
+                try {
+                    const created = await this.api(`/api/calendars/${calId}/notes`, {
+                        method: 'POST',
+                        body: {
+                            text,
+                            due_at: dueIso,
+                            tz_offset_minutes: tzOffset,
+                        },
+                    });
+                    this.notes = this.notes.filter(n => n.id !== tempId);
+                    this.upsertNoteLocal(created);
+
+                    if (
+                        dueVal &&
+                        !this.pushSubscribedOnDevice &&
+                        localStorage.getItem('calindar_notif_muted') !== '1' &&
+                        ('Notification' in window) &&
+                        Notification.permission === 'granted'
+                    ) {
+                        this.enablePushOnThisDevice({ silentIfUnsupported: true }).catch(() => {});
+                    }
+                } catch (err) {
+                    this.notes = this.notes.filter(n => n.id !== tempId);
+                    this.recomputeCalendarCounts();
+                    this.renderEverything();
+                    input.value = text;
+                    if (dueVal) {
+                        document.getElementById('quickNoteDue').value = dueVal;
+                        document.getElementById('quickNoteOptions').hidden = false;
+                    }
+                    this.toast(err.message, 'error');
+                }
+            });
         }
 
         async toggleNote(noteId) {
+            const lockKey = `note_toggle_${noteId}`;
+            if (this.pendingLocks.has(lockKey)) return;
             const note = this.notes.find(n => n.id === noteId);
-            if (!note) return;
-            try {
-                const updated = await this.api(`/api/notes/${noteId}`, {
-                    method: 'PATCH',
-                    body: { completed: !note.completed },
+            if (!note || note._optimistic) return;
+
+            const prevCompleted = note.completed;
+            const prevCompletedBy = note.completed_by;
+            const nextCompleted = !prevCompleted;
+
+            await this.runLocked(lockKey, null, null, async () => {
+                this.upsertNoteLocal({
+                    ...note,
+                    completed: nextCompleted,
+                    completed_by: nextCompleted && this.user ? {
+                        id: this.user.id,
+                        display_name: this.user.display_name,
+                    } : null,
                 });
-                this.upsertNoteLocal(updated);
-            } catch (err) {
-                this.toast(err.message, 'error');
-            }
+
+                try {
+                    const updated = await this.api(`/api/notes/${noteId}`, {
+                        method: 'PATCH',
+                        body: { completed: nextCompleted },
+                    });
+                    this.upsertNoteLocal(updated);
+                } catch (err) {
+                    this.upsertNoteLocal({
+                        ...note,
+                        completed: prevCompleted,
+                        completed_by: prevCompletedBy,
+                    });
+                    this.toast(err.message, 'error');
+                }
+            });
         }
 
         async deleteNote(noteId) {
-            try {
-                await this.api(`/api/notes/${noteId}`, { method: 'DELETE' });
+            const lockKey = `note_del_${noteId}`;
+            if (this.pendingLocks.has(lockKey)) return;
+            const prevNote = this.notes.find(n => n.id === noteId);
+            if (!prevNote || prevNote._optimistic) return;
+
+            await this.runLocked(lockKey, null, null, async () => {
+                this.optimisticDeletedNoteIds.add(noteId);
                 this.notes = this.notes.filter(n => n.id !== noteId);
                 this.recomputeCalendarCounts();
                 this.saveOfflineSnapshot();
                 this.renderEverything();
-            } catch (err) {
-                this.toast(err.message, 'error');
-            }
+
+                try {
+                    await this.api(`/api/notes/${noteId}`, { method: 'DELETE' });
+                } catch (err) {
+                    this.optimisticDeletedNoteIds.delete(noteId);
+                    this.upsertNoteLocal(prevNote);
+                    this.toast(err.message, 'error');
+                } finally {
+                    this.optimisticDeletedNoteIds.delete(noteId);
+                }
+            });
         }
 
         async clearCompletedNotes() {
             const targetCals = this.activeCalendarId !== 'all'
                 ? [this.activeCalendarId]
                 : [...new Set(this.notes.filter(n => n.completed).map(n => n.calendar_id))];
+            if (targetCals.length === 0) return;
 
-            try {
-                await Promise.all(
-                    targetCals.map(cid => this.api(`/api/calendars/${cid}/notes/completed`, { method: 'DELETE' }))
-                );
+            const btn = document.getElementById('clearCompletedNotesBtn');
+            const backupNotes = [...this.notes];
+            await this.runLocked('notes_clear', btn, 'Clearing...', async () => {
                 this.notes = this.notes.filter(n => !targetCals.includes(n.calendar_id) || !n.completed);
+                this.recomputeCalendarCounts();
                 this.saveOfflineSnapshot();
                 this.renderEverything();
-            } catch (err) {
-                this.toast(err.message, 'error');
-            }
+
+                try {
+                    await Promise.all(
+                        targetCals.map(cid => this.api(`/api/calendars/${cid}/notes/completed`, { method: 'DELETE' }))
+                    );
+                } catch (err) {
+                    this.notes = backupNotes;
+                    this.recomputeCalendarCounts();
+                    this.saveOfflineSnapshot();
+                    this.renderEverything();
+                    this.toast(err.message, 'error');
+                }
+            });
         }
 
         // ---------------------------------------------------------------------
@@ -2969,16 +3221,19 @@
                 body.new_password = new_password;
             }
 
-            try {
-                const res = await this.api('/api/auth/profile', { method: 'PATCH', body });
-                this.user = res.user;
-                this.renderUserFooter();
-                await this.refreshAllData();
-                this.closeModal('profileModal');
-                this.toast('Profile saved', 'success');
-            } catch (err) {
-                this.toast(err.message, 'error');
-            }
+            const btn = document.getElementById('profileSubmitBtn');
+            await this.runLocked('profile_save', btn, 'Saving...', async () => {
+                try {
+                    const res = await this.api('/api/auth/profile', { method: 'PATCH', body });
+                    this.user = res.user;
+                    this.renderUserFooter();
+                    this.closeModal('profileModal');
+                    this.toast('Profile saved', 'success');
+                    this.refreshAllData().catch(() => {});
+                } catch (err) {
+                    this.toast(err.message, 'error');
+                }
+            });
         }
 
         // ---------------------------------------------------------------------
@@ -3342,6 +3597,646 @@
             }, { passive: true });
         }
 
+        // ---------------------------------------------------------------------
+        // AI Schedule Image & PDF Import Controller
+        // ---------------------------------------------------------------------
+
+        async openImportModal() {
+            if (this.calendars.length === 0) {
+                this.toast('Create or join a shared calendar first before importing a schedule', 'info');
+                this.openCalendarModal();
+                return;
+            }
+
+            this.closeMobileDrawers();
+            this.populateImportTargetCalendars();
+            this.setImportError('');
+            this.openModal('importScheduleModal');
+
+            try {
+                const res = await this.api('/api/imports');
+                this.importAiStatus = res.ai || this.importAiStatus;
+                this.storedImportDocs = res.documents || [];
+                this.renderImportAiBadge();
+                this.renderStoredImportsBar();
+
+                if (!this.importAiStatus.configured) {
+                    document.getElementById('importAiKeyBox').hidden = false;
+                }
+
+                if (this.activeImportDoc) {
+                    const stillExists = this.storedImportDocs.some(d => d.id === this.activeImportDoc.id);
+                    if (stillExists) {
+                        this.renderActiveImportDocument(this.activeImportDoc);
+                        return;
+                    }
+                }
+                this.resetImportWorkspaceToUpload();
+            } catch (err) {
+                this.setImportError(err.message);
+            }
+        }
+
+        populateImportTargetCalendars() {
+            const sel = document.getElementById('importTargetCalSelect');
+            if (!sel) return;
+            sel.innerHTML = this.calendars.map(c =>
+                `<option value="${c.id}">${escapeHtml(c.emoji)} ${escapeHtml(c.name)}</option>`
+            ).join('');
+            if (this.activeCalendarId !== 'all') {
+                sel.value = String(this.activeCalendarId);
+            } else if (this.calendars[0]) {
+                sel.value = String(this.calendars[0].id);
+            }
+        }
+
+        renderImportAiBadge() {
+            const btn = document.getElementById('toggleAiKeyConfigBtn');
+            const txt = document.getElementById('aiEngineStatusText');
+            if (!btn || !txt) return;
+
+            if (this.importAiStatus?.configured) {
+                btn.classList.remove('needs-key');
+                const hint = this.importAiStatus.key_hint ? ` · ${this.importAiStatus.key_hint}` : '';
+                txt.textContent = `Gemini Ready${hint}`;
+            } else {
+                btn.classList.add('needs-key');
+                txt.textContent = 'Connect Gemini Key';
+            }
+        }
+
+        renderStoredImportsBar() {
+            const bar = document.getElementById('storedImportsBar');
+            const sel = document.getElementById('storedImportsSelect');
+            if (!bar || !sel) return;
+
+            if (!this.storedImportDocs || this.storedImportDocs.length === 0) {
+                bar.hidden = true;
+                return;
+            }
+
+            bar.hidden = false;
+            const opts = ['<option value="">— Choose a stored schedule image / PDF —</option>'];
+            for (const doc of this.storedImportDocs) {
+                const kindIcon = doc.is_pdf ? '📄 PDF' : '🖼️ IMG';
+                const period = doc.period_label ? ` (${doc.period_label})` : '';
+                const namesInfo = doc.people_count > 0 ? ` · ${doc.people_count} names` : '';
+                const selectedAttr = (this.activeImportDoc && this.activeImportDoc.id === doc.id) ? 'selected' : '';
+                opts.push(
+                    `<option value="${doc.id}" ${selectedAttr}>${kindIcon} · ${escapeHtml(doc.document_title || doc.original_filename)}${escapeHtml(period)}${escapeHtml(namesInfo)}</option>`
+                );
+            }
+            sel.innerHTML = opts.join('');
+            const delBtn = document.getElementById('deleteStoredDocBtn');
+            if (delBtn) delBtn.hidden = !this.activeImportDoc;
+        }
+
+        resetImportWorkspaceToUpload() {
+            this.activeImportDoc = null;
+            this.activePersonExtraction = null;
+            this.selectedImportEntryKeys.clear();
+            document.getElementById('importDropzoneWrap').hidden = false;
+            document.getElementById('importDropzoneIdle').hidden = false;
+            document.getElementById('importDropzoneBusy').hidden = true;
+            document.getElementById('importAnalyzedWorkspace').hidden = true;
+            const fileIn = document.getElementById('importFileInput');
+            if (fileIn) fileIn.value = '';
+            this.setImportError('');
+            this.renderStoredImportsBar();
+        }
+
+        setImportError(msg) {
+            const box = document.getElementById('importErrorBox');
+            if (!box) return;
+            if (!msg) {
+                box.hidden = true;
+                box.textContent = '';
+            } else {
+                box.textContent = msg;
+                box.hidden = false;
+            }
+        }
+
+        setImportDropzoneBusy(isBusy, title = '', sub = '') {
+            const idle = document.getElementById('importDropzoneIdle');
+            const busy = document.getElementById('importDropzoneBusy');
+            if (idle) idle.hidden = isBusy;
+            if (busy) busy.hidden = !isBusy;
+            if (title) {
+                const t = document.getElementById('importBusyTitle');
+                if (t) t.textContent = title;
+            }
+            if (sub) {
+                const s = document.getElementById('importBusySub');
+                if (s) s.textContent = sub;
+            }
+        }
+
+        async handleSaveGeminiKey() {
+            const input = document.getElementById('importGeminiKeyInput');
+            const btn = document.getElementById('saveGeminiKeyBtn');
+            const rawKey = (input?.value || '').trim();
+            if (!rawKey) {
+                this.setImportError('Please paste your Google Gemini API key first');
+                return;
+            }
+            this.setImportError('');
+            if (btn) btn.disabled = true;
+            try {
+                const res = await this.api('/api/imports/ai-config', {
+                    method: 'POST',
+                    body: { api_key: rawKey },
+                });
+                this.importAiStatus = res;
+                if (input) input.value = '';
+                document.getElementById('importAiKeyBox').hidden = true;
+                this.renderImportAiBadge();
+                this.toast('Google Gemini AI connected!', 'success');
+
+                if (this.activeImportDoc && this.activeImportDoc.analysis_status !== 'analyzed') {
+                    await this.reanalyzeActiveImportDoc();
+                }
+            } catch (err) {
+                this.setImportError(err.message);
+            } finally {
+                if (btn) btn.disabled = false;
+            }
+        }
+
+        async handleScheduleFileSelected(file) {
+            if (!file) return;
+            this.setImportError('');
+            document.getElementById('importDropzoneWrap').hidden = false;
+            document.getElementById('importAnalyzedWorkspace').hidden = true;
+            this.setImportDropzoneBusy(
+                true,
+                'Storing schedule & scanning names with Gemini AI...',
+                `Uploading ${file.name}`
+            );
+
+            const formData = new FormData();
+            formData.append('file', file);
+            formData.append('tz_offset_minutes', String(new Date().getTimezoneOffset()));
+            const targetCal = document.getElementById('importTargetCalSelect')?.value;
+            if (targetCal) {
+                formData.append('calendar_id', targetCal);
+            }
+
+            try {
+                const res = await this.api('/api/imports/upload', {
+                    method: 'POST',
+                    body: formData,
+                });
+                if (res.ai) {
+                    this.importAiStatus = res.ai;
+                    this.renderImportAiBadge();
+                }
+                const doc = res.document;
+                this.upsertStoredImportDoc(doc);
+
+                if (res.needs_api_key) {
+                    this.activeImportDoc = doc;
+                    this.setImportDropzoneBusy(false);
+                    document.getElementById('importAiKeyBox').hidden = false;
+                    this.renderActiveImportDocument(doc);
+                    this.setImportError('Schedule file stored! Paste your free Google Gemini API key above and click Save Key to collect the names automatically.');
+                    document.getElementById('importGeminiKeyInput')?.focus();
+                    return;
+                }
+
+                this.renderActiveImportDocument(doc);
+                this.toast(`Found ${doc.people?.length || 0} name(s) on schedule`, 'success');
+            } catch (err) {
+                this.setImportDropzoneBusy(false);
+                if (err.payload?.document) {
+                    this.upsertStoredImportDoc(err.payload.document);
+                    this.renderActiveImportDocument(err.payload.document);
+                }
+                if (err.payload?.needs_api_key) {
+                    document.getElementById('importAiKeyBox').hidden = false;
+                }
+                this.setImportError(err.message);
+            }
+        }
+
+        upsertStoredImportDoc(doc) {
+            if (!doc) return;
+            const summary = {
+                ...doc,
+                people_count: doc.people ? doc.people.length : (doc.people_count || 0),
+            };
+            const idx = this.storedImportDocs.findIndex(d => d.id === doc.id);
+            if (idx >= 0) {
+                this.storedImportDocs[idx] = summary;
+            } else {
+                this.storedImportDocs.unshift(summary);
+            }
+            this.renderStoredImportsBar();
+        }
+
+        async loadStoredImportDocument(docId) {
+            if (!docId) {
+                this.resetImportWorkspaceToUpload();
+                return;
+            }
+            this.setImportError('');
+            try {
+                const res = await this.api(`/api/imports/${docId}`);
+                if (res.ai) {
+                    this.importAiStatus = res.ai;
+                    this.renderImportAiBadge();
+                }
+                this.renderActiveImportDocument(res.document);
+            } catch (err) {
+                this.setImportError(err.message);
+            }
+        }
+
+        async reanalyzeActiveImportDoc() {
+            if (!this.activeImportDoc) return;
+            this.setImportError('');
+            const btn = document.getElementById('reanalyzeDocBtn');
+            if (btn) btn.disabled = true;
+            document.getElementById('importPersonLoading').hidden = false;
+            document.getElementById('importPersonLoadingText').textContent = 'Scanning stored file for names, dates, and shift legend...';
+            document.getElementById('importSelectNamePrompt').hidden = true;
+            document.getElementById('importPersonResultBox').hidden = true;
+
+            try {
+                const res = await this.api(`/api/imports/${this.activeImportDoc.id}/analyze`, {
+                    method: 'POST',
+                    body: { tz_offset_minutes: new Date().getTimezoneOffset() },
+                });
+                this.upsertStoredImportDoc(res.document);
+                this.renderActiveImportDocument(res.document);
+                this.toast(`Detected ${res.document.people?.length || 0} name(s) on schedule`, 'success');
+            } catch (err) {
+                if (err.payload?.needs_api_key) {
+                    document.getElementById('importAiKeyBox').hidden = false;
+                }
+                this.setImportError(err.message);
+            } finally {
+                document.getElementById('importPersonLoading').hidden = true;
+                if (btn) btn.disabled = false;
+            }
+        }
+
+        async deleteActiveStoredImportDoc() {
+            const selId = Number(document.getElementById('storedImportsSelect')?.value || 0);
+            const targetDoc = this.activeImportDoc || this.storedImportDocs.find(d => d.id === selId);
+            if (!targetDoc) return;
+            const ok = await this.confirmDialog(
+                'Delete Stored Schedule?',
+                `Remove "${targetDoc.original_filename}" from stored schedule files? Already-added calendar events will remain untouched.`
+            );
+            if (!ok) return;
+
+            try {
+                const delId = targetDoc.id;
+                await this.api(`/api/imports/${delId}`, { method: 'DELETE' });
+                this.storedImportDocs = this.storedImportDocs.filter(d => d.id !== delId);
+                this.toast('Stored schedule file deleted', 'info');
+                this.resetImportWorkspaceToUpload();
+            } catch (err) {
+                this.setImportError(err.message);
+            }
+        }
+
+        renderActiveImportDocument(doc) {
+            this.activeImportDoc = doc;
+            this.activePersonExtraction = null;
+            this.selectedImportEntryKeys.clear();
+
+            document.getElementById('importDropzoneWrap').hidden = true;
+            this.setImportDropzoneBusy(false);
+            document.getElementById('importAnalyzedWorkspace').hidden = false;
+            this.renderStoredImportsBar();
+
+            document.getElementById('importFileNameBadge').textContent = doc.original_filename;
+            const rawLink = document.getElementById('importOpenRawLink');
+            rawLink.href = doc.file_url;
+
+            const imgEl = document.getElementById('importImagePreview');
+            const pdfEl = document.getElementById('importPdfPreview');
+            if (doc.is_pdf) {
+                imgEl.hidden = true;
+                imgEl.removeAttribute('src');
+                pdfEl.src = doc.file_url;
+                pdfEl.hidden = false;
+            } else {
+                pdfEl.hidden = true;
+                pdfEl.removeAttribute('src');
+                imgEl.src = doc.file_url;
+                imgEl.hidden = false;
+            }
+
+            document.getElementById('importDocTitleText').textContent = doc.document_title || doc.original_filename;
+            const periodEl = document.getElementById('importDocPeriodText');
+            if (doc.period_label) {
+                periodEl.textContent = doc.period_label;
+                periodEl.hidden = false;
+            } else {
+                periodEl.hidden = true;
+            }
+
+            const unitEl = document.getElementById('importDocUnitText');
+            if (doc.organization_unit) {
+                unitEl.textContent = doc.organization_unit;
+                unitEl.hidden = false;
+            } else {
+                unitEl.hidden = true;
+            }
+
+            const legendWrap = document.getElementById('importLegendWrap');
+            const legendList = document.getElementById('importLegendList');
+            const legend = Array.isArray(doc.legend) ? doc.legend : [];
+            const metaCard = document.getElementById('importMetaCard');
+            const hasRichMeta = Boolean(
+                doc.analysis_status === 'analyzed' ||
+                doc.period_label ||
+                doc.organization_unit ||
+                legend.length > 0 ||
+                (doc.document_title && doc.document_title !== doc.original_filename)
+            );
+            if (metaCard) metaCard.hidden = !hasRichMeta;
+            if (legend.length > 0) {
+                legendWrap.hidden = false;
+                legendList.innerHTML = legend.map(item => {
+                    const isWork = Boolean(item.is_work_shift);
+                    let hours = '';
+                    if (isWork && item.start_time_24h && item.end_time_24h) {
+                        const s = parseLocalISO(`2026-01-01T${item.start_time_24h}:00`);
+                        const e = parseLocalISO(`2026-01-01T${item.end_time_24h}:00`);
+                        hours = ` · ${formatReadableTime(s)}–${formatReadableTime(e)}${item.ends_next_day ? ' (+1d)' : ''}`;
+                    } else if (!isWork) {
+                        hours = ' · Skipped';
+                    }
+                    return `
+                        <span class="legend-chip ${isWork ? '' : 'off'}">
+                            <code>${escapeHtml(item.code)}</code>
+                            <span>${escapeHtml(item.label)}${escapeHtml(hours)}</span>
+                        </span>
+                    `;
+                }).join('');
+            } else {
+                legendWrap.hidden = true;
+                legendList.innerHTML = '';
+            }
+
+            const people = Array.isArray(doc.people) ? doc.people : [];
+            const countBadge = document.getElementById('importNamesCountBadge');
+            countBadge.textContent = `${people.length} ${people.length === 1 ? 'name' : 'names'}`;
+
+            const personSel = document.getElementById('importPersonSelect');
+            if (people.length === 0) {
+                const emptyPrompt = this.importAiStatus?.configured
+                    ? '— Click Re-scan on the left to detect names —'
+                    : '— Connect Gemini key above, then click Re-scan —';
+                personSel.innerHTML = `<option value="">${emptyPrompt}</option>`;
+                personSel.disabled = true;
+                document.getElementById('rescanPersonBtn').hidden = true;
+                document.getElementById('importPersonLoading').hidden = true;
+                document.getElementById('importSelectNamePrompt').hidden = false;
+                document.getElementById('importPersonResultBox').hidden = true;
+                return;
+            }
+
+            personSel.disabled = false;
+            const hasGroups = people.some(p => Boolean(p.group));
+            let html = `<option value="">— Select whose schedule to import (${people.length} found) —</option>`;
+
+            if (hasGroups) {
+                const groupsOrder = [];
+                const byGroup = new Map();
+                for (const p of people) {
+                    const gName = p.group || 'Schedule Members';
+                    if (!byGroup.has(gName)) {
+                        byGroup.set(gName, []);
+                        groupsOrder.push(gName);
+                    }
+                    byGroup.get(gName).push(p);
+                }
+                for (const gName of groupsOrder) {
+                    html += `<optgroup label="${escapeHtml(gName)}">`;
+                    for (const p of byGroup.get(gName)) {
+                        html += `<option value="${escapeHtml(p.name)}">${escapeHtml(p.name)}</option>`;
+                    }
+                    html += '</optgroup>';
+                }
+            } else {
+                for (const p of people) {
+                    html += `<option value="${escapeHtml(p.name)}">${escapeHtml(p.name)}</option>`;
+                }
+            }
+            personSel.innerHTML = html;
+
+            document.getElementById('rescanPersonBtn').hidden = true;
+            document.getElementById('importPersonLoading').hidden = true;
+            document.getElementById('importPersonResultBox').hidden = true;
+            document.getElementById('importSelectNamePrompt').hidden = false;
+
+            if (people.length === 1) {
+                personSel.value = people[0].name;
+                this.handleImportPersonChanged(false);
+            }
+        }
+
+        async handleImportPersonChanged(forceRefresh = false) {
+            const personName = document.getElementById('importPersonSelect')?.value || '';
+            const rescanBtn = document.getElementById('rescanPersonBtn');
+            this.setImportError('');
+
+            if (!personName || !this.activeImportDoc) {
+                if (rescanBtn) rescanBtn.hidden = true;
+                document.getElementById('importPersonLoading').hidden = true;
+                document.getElementById('importPersonResultBox').hidden = true;
+                document.getElementById('importSelectNamePrompt').hidden = false;
+                return;
+            }
+
+            if (rescanBtn) rescanBtn.hidden = false;
+            document.getElementById('importSelectNamePrompt').hidden = true;
+            document.getElementById('importPersonResultBox').hidden = true;
+            document.getElementById('importPersonLoading').hidden = false;
+            document.getElementById('importPersonLoadingText').textContent =
+                `Analyzing ${personName}'s active work shifts...`;
+
+            try {
+                const res = await this.api(`/api/imports/${this.activeImportDoc.id}/extract-schedule`, {
+                    method: 'POST',
+                    body: {
+                        person_name: personName,
+                        tz_offset_minutes: new Date().getTimezoneOffset(),
+                        force_refresh: Boolean(forceRefresh),
+                    },
+                });
+                this.activePersonExtraction = res;
+                this.selectedImportEntryKeys = new Set(
+                    (res.entries || [])
+                        .filter(e => e.importable && e.status === 'upcoming')
+                        .map(e => e.entry_key)
+                );
+                this.renderImportedPersonSchedule();
+            } catch (err) {
+                document.getElementById('importSelectNamePrompt').hidden = false;
+                this.setImportError(err.message);
+            } finally {
+                document.getElementById('importPersonLoading').hidden = true;
+            }
+        }
+
+        renderImportedPersonSchedule() {
+            const data = this.activePersonExtraction;
+            const resultBox = document.getElementById('importPersonResultBox');
+            if (!data || !resultBox) return;
+
+            resultBox.hidden = false;
+            const sum = data.summary || {};
+            const pills = [];
+            pills.push(
+                `<span class="import-stat-pill upcoming"><i class="fa-solid fa-circle-check"></i> ${sum.upcoming_importable_count || 0} Upcoming Work Shifts</span>`
+            );
+            if (sum.past_skipped_count > 0) {
+                pills.push(`<span class="import-stat-pill">${sum.past_skipped_count} Past Skipped</span>`);
+            }
+            if (sum.off_duty_skipped_count > 0) {
+                pills.push(`<span class="import-stat-pill">${sum.off_duty_skipped_count} Off-Duty Skipped</span>`);
+            }
+            if (data.row_total_printed) {
+                pills.push(
+                    `<span class="import-stat-pill verified">Sheet Total: ${escapeHtml(data.row_total_printed)} (${sum.work_shifts_total || 0} shifts)</span>`
+                );
+            }
+            document.getElementById('importSummaryPills').innerHTML = pills.join('');
+
+            const hideSkipped = Boolean(document.getElementById('importHideSkippedCheck')?.checked);
+            const entries = (data.entries || []).filter(e => !hideSkipped || e.status === 'upcoming');
+            const listEl = document.getElementById('importEntriesList');
+
+            if (entries.length === 0) {
+                listEl.innerHTML = `<div class="import-empty-step" style="border:none;">No upcoming active work shifts to show.</div>`;
+            } else {
+                listEl.innerHTML = entries.map(entry => {
+                    const startDt = parseLocalISO(entry.start_time);
+                    const endDt = parseLocalISO(entry.end_time);
+                    const dateLabel = startDt
+                        ? `${SHORT_DAYS[startDt.getDay()]}, ${SHORT_MONTHS[startDt.getMonth()]} ${startDt.getDate()}`
+                        : entry.iso_date;
+
+                    let timeSpan = 'Off Duty / Leave';
+                    if (entry.is_work_shift) {
+                        if (entry.all_day) {
+                            timeSpan = 'All day work shift';
+                        } else if (startDt && endDt) {
+                            timeSpan = entry.ends_next_day
+                                ? `${formatReadableTime(startDt)} – ${SHORT_MONTHS[endDt.getMonth()]} ${endDt.getDate()}, ${formatReadableTime(endDt)} (Overnight)`
+                                : `${formatReadableTime(startDt)} – ${formatReadableTime(endDt)}`;
+                        }
+                    }
+                    if (entry.notes) {
+                        timeSpan += ` · ${entry.notes}`;
+                    }
+
+                    const isUpcoming = entry.importable && entry.status === 'upcoming';
+                    const isChecked = isUpcoming && this.selectedImportEntryKeys.has(entry.entry_key);
+                    let badgeHtml = '<span class="import-entry-badge">Upcoming</span>';
+                    if (entry.status === 'past') {
+                        badgeHtml = '<span class="import-entry-badge past">Past · Skipped</span>';
+                    } else if (entry.status === 'off_duty') {
+                        badgeHtml = '<span class="import-entry-badge off">Off · Skipped</span>';
+                    }
+
+                    return `
+                        <label class="import-entry-row ${isUpcoming ? '' : 'skipped'}">
+                            <input
+                                type="checkbox"
+                                class="import-entry-check"
+                                data-entry-key="${escapeHtml(entry.entry_key)}"
+                                ${isChecked ? 'checked' : ''}
+                                ${isUpcoming ? '' : 'disabled'}
+                            >
+                            <span class="import-entry-date">${escapeHtml(dateLabel)}</span>
+                            <span class="import-entry-code">${escapeHtml(entry.code || '•')}</span>
+                            <span class="import-entry-main">
+                                <span class="import-entry-title">${escapeHtml(entry.label)}</span>
+                                <span class="import-entry-time">${escapeHtml(timeSpan)}</span>
+                            </span>
+                            ${badgeHtml}
+                        </label>
+                    `;
+                }).join('');
+
+                listEl.querySelectorAll('.import-entry-check:not([disabled])').forEach(chk => {
+                    chk.addEventListener('change', () => {
+                        const key = chk.dataset.entryKey;
+                        if (chk.checked) this.selectedImportEntryKeys.add(key);
+                        else this.selectedImportEntryKeys.delete(key);
+                        this.updateCommitImportButtonState();
+                    });
+                });
+            }
+
+            this.updateCommitImportButtonState();
+        }
+
+        updateCommitImportButtonState() {
+            const btn = document.getElementById('commitImportBtn');
+            const txt = document.getElementById('commitImportBtnText');
+            if (!btn || !txt) return;
+
+            const count = this.selectedImportEntryKeys.size;
+            btn.disabled = count === 0;
+            if (count === 0) {
+                txt.textContent = 'No Upcoming Shifts to Add';
+            } else {
+                txt.textContent = `Add ${count} Upcoming Shift${count === 1 ? '' : 's'} to Calendar`;
+            }
+        }
+
+        async handleCommitImportedSchedule() {
+            if (!this.activeImportDoc || !this.activePersonExtraction) return;
+            const count = this.selectedImportEntryKeys.size;
+            if (count === 0 || this.pendingLocks.has('import_commit')) return;
+
+            const calendarId = Number(document.getElementById('importTargetCalSelect')?.value);
+            const reminderMinutes = Number(document.getElementById('importReminderSelect')?.value ?? 30);
+            const includeName = Boolean(document.getElementById('importIncludeNameCheck')?.checked);
+            const btn = document.getElementById('commitImportBtn');
+
+            this.setImportError('');
+            await this.runLocked('import_commit', btn, `Importing ${count} Shift${count === 1 ? '' : 's'}...`, async () => {
+                try {
+                    const res = await this.api(`/api/imports/${this.activeImportDoc.id}/commit`, {
+                        method: 'POST',
+                        body: {
+                            calendar_id: calendarId,
+                            person_name: this.activePersonExtraction.person_name,
+                            include_name_in_title: includeName,
+                            reminder_minutes: reminderMinutes,
+                            category: 'schedule',
+                            tz_offset_minutes: new Date().getTimezoneOffset(),
+                            selected_entry_keys: [...this.selectedImportEntryKeys],
+                        },
+                    });
+
+                    await this.refreshAllData();
+                    if (res.first_event_date) {
+                        const jumpDt = parseLocalISO(`${res.first_event_date}T09:00:00`);
+                        if (jumpDt && !isNaN(jumpDt.getTime())) {
+                            this.selectedDate = jumpDt;
+                            this.viewDate = new Date(jumpDt.getFullYear(), jumpDt.getMonth(), 1);
+                            this.renderEverything();
+                        }
+                    }
+                    this.closeModal('importScheduleModal');
+                    this.toast(res.message || `Imported ${res.created_count} upcoming shift(s)!`, 'success');
+                } catch (err) {
+                    this.setImportError(err.message);
+                }
+            });
+            this.updateCommitImportButtonState();
+        }
+
         bindUI() {
             this.bindSwipeGestures();
 
@@ -3469,6 +4364,78 @@
                 this.closeMobileDrawers();
                 this.openEventModal();
             });
+            document.getElementById('openImportModalSidebarBtn')?.addEventListener('click', () => {
+                this.openImportModal();
+            });
+            document.getElementById('openImportModalToolbarBtn')?.addEventListener('click', () => {
+                this.openImportModal();
+            });
+            document.getElementById('aiPromoTryBtn')?.addEventListener('click', () => {
+                this.openImportModal();
+            });
+            document.getElementById('aiPromoDismissBtn')?.addEventListener('click', () => {
+                localStorage.setItem('calindar_ai_promo_dismissed', '1');
+                this.updateAiPromoBanner();
+            });
+            document.getElementById('switchToImportFromEventBtn')?.addEventListener('click', () => {
+                this.closeModal('eventModal');
+                this.openImportModal();
+            });
+
+            // AI Schedule Import Modal Controls
+            document.getElementById('toggleAiKeyConfigBtn')?.addEventListener('click', () => {
+                const box = document.getElementById('importAiKeyBox');
+                if (box) {
+                    box.hidden = !box.hidden;
+                    if (!box.hidden) document.getElementById('importGeminiKeyInput')?.focus();
+                }
+            });
+            document.getElementById('saveGeminiKeyBtn')?.addEventListener('click', () => this.handleSaveGeminiKey());
+            document.getElementById('importGeminiKeyInput')?.addEventListener('keydown', (e) => {
+                if (e.key === 'Enter') {
+                    e.preventDefault();
+                    this.handleSaveGeminiKey();
+                }
+            });
+            document.getElementById('storedImportsSelect')?.addEventListener('change', (e) => {
+                const val = e.target.value;
+                this.loadStoredImportDocument(val ? Number(val) : null);
+            });
+            document.getElementById('uploadAnotherDocBtn')?.addEventListener('click', () => this.resetImportWorkspaceToUpload());
+            document.getElementById('deleteStoredDocBtn')?.addEventListener('click', () => this.deleteActiveStoredImportDoc());
+
+            const importDropzone = document.getElementById('importDropzone');
+            const importFileInput = document.getElementById('importFileInput');
+            importFileInput?.addEventListener('change', (e) => {
+                const file = e.target.files?.[0];
+                if (file) this.handleScheduleFileSelected(file);
+            });
+            if (importDropzone) {
+                ['dragenter', 'dragover'].forEach(evName => {
+                    importDropzone.addEventListener(evName, (e) => {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        importDropzone.classList.add('dragover');
+                    });
+                });
+                ['dragleave', 'drop'].forEach(evName => {
+                    importDropzone.addEventListener(evName, (e) => {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        importDropzone.classList.remove('dragover');
+                    });
+                });
+                importDropzone.addEventListener('drop', (e) => {
+                    const file = e.dataTransfer?.files?.[0];
+                    if (file) this.handleScheduleFileSelected(file);
+                });
+            }
+
+            document.getElementById('reanalyzeDocBtn')?.addEventListener('click', () => this.reanalyzeActiveImportDoc());
+            document.getElementById('importPersonSelect')?.addEventListener('change', () => this.handleImportPersonChanged(false));
+            document.getElementById('rescanPersonBtn')?.addEventListener('click', () => this.handleImportPersonChanged(true));
+            document.getElementById('importHideSkippedCheck')?.addEventListener('change', () => this.renderImportedPersonSchedule());
+            document.getElementById('commitImportBtn')?.addEventListener('click', () => this.handleCommitImportedSchedule());
             document.getElementById('mobileFabAddBtn')?.addEventListener('click', () => {
                 this.closeMobileDrawers();
                 this.openEventModal();
@@ -3579,6 +4546,9 @@
                 if (e.key === 'n' || e.key === 'N') {
                     e.preventDefault();
                     this.openEventModal();
+                } else if (e.key === 'i' || e.key === 'I') {
+                    e.preventDefault();
+                    this.openImportModal();
                 } else if (e.key === 't' || e.key === 'T') {
                     e.preventDefault();
                     this.jumpToToday();
