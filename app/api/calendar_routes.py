@@ -13,7 +13,7 @@ from app.models import (
     normalize_share_code,
 )
 from app.socket_events import get_online_user_ids
-from app.push_service import maybe_sweep_on_request
+from app.push_service import maybe_sweep_on_request, notify_partners_activity
 from app.security import rate_limit
 from . import api_bp
 from .auth_utils import get_membership, login_required, require_calendar_access
@@ -265,6 +265,16 @@ def join_calendar():
     db.session.add(membership)
     db.session.commit()
 
+    notify_partners_activity(
+        calendar_id=calendar.id,
+        actor_id=user.id,
+        title=f'{calendar.emoji or "💑"} {user.display_name} joined "{calendar.name}"',
+        body='Your shared calendar is now synced together!',
+        tag=f'calindar-partner-join-{calendar.id}-{user.id}',
+        kind='partner_joined_calendar',
+        extra={'calendar_id': calendar.id},
+    )
+
     socketio.emit(
         'calendar_updated',
         {
@@ -363,11 +373,18 @@ def transfer_ownership(calendar_id: int):
         return err
 
     data = request.get_json(silent=True) or {}
-    new_owner_id = data.get('new_owner_id')
-    if not new_owner_id:
+    raw_new_owner_id = data.get('new_owner_id')
+    if raw_new_owner_id is None or raw_new_owner_id == '':
         return jsonify({'error': 'new_owner_id is required'}), 400
+    try:
+        target_owner_id = int(raw_new_owner_id)
+    except (TypeError, ValueError):
+        return jsonify({'error': 'new_owner_id must be a valid user ID'}), 400
 
-    target = get_membership(calendar_id, int(new_owner_id))
+    if target_owner_id == user.id:
+        return jsonify({'error': 'You are already the owner of this calendar'}), 400
+
+    target = get_membership(calendar_id, target_owner_id)
     if not target:
         return jsonify({'error': 'Target user is not a member of this calendar'}), 404
 

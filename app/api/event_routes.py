@@ -1,6 +1,8 @@
+from datetime import datetime, timedelta
 from flask import g, jsonify, request
 from app import socketio
 from app.models import (
+    Calendar,
     Event,
     SharedNote,
     User,
@@ -11,6 +13,8 @@ from app.models import (
     utcnow_naive,
 )
 from app.push_service import (
+    local_to_utc_naive,
+    notify_partners_activity,
     notify_partners_event_added,
     schedule_event_reminder,
     schedule_note_reminder,
@@ -22,6 +26,76 @@ from .auth_utils import login_required, parse_local_datetime, require_calendar_a
 def _user_calendar_ids(user_id: int) -> list[int]:
     rows = UserCalendar.query.filter_by(user_id=user_id).all()
     return [r.calendar_id for r in rows]
+
+
+def _clamp_tz_offset(raw_val) -> int:
+    try:
+        return max(-840, min(840, int(raw_val or 0)))
+    except (TypeError, ValueError):
+        return 0
+
+
+def _validate_event_chronology(
+    *,
+    start_time: datetime,
+    end_time: datetime,
+    all_day: bool,
+    recurrence: str,
+    recurrence_until: datetime | None,
+    reminder_minutes: int,
+    tz_offset_minutes: int,
+    enforce_future_start: bool,
+) -> tuple[str | None, int]:
+    """
+    Validate chronological integrity of an event.
+    Returns `(error_message, resolved_reminder_minutes)`.
+    """
+    now_utc = utcnow_naive()
+    now_local = now_utc - timedelta(minutes=tz_offset_minutes)
+
+    if start_time.year < 2000 or end_time.year > now_utc.year + 50:
+        return 'Event date must be within a valid 50-year scheduling window', reminder_minutes
+
+    if all_day:
+        if end_time < start_time:
+            return 'End date must be on or after start date', reminder_minutes
+        if enforce_future_start and start_time.date() < now_local.date():
+            return 'Events cannot be scheduled on a past date — please choose today or a future date', reminder_minutes
+        # If an all-day event is scheduled for today (non-recurring), midnight today has already passed
+        if (
+            recurrence == 'none'
+            and reminder_minutes >= 0
+            and start_time.date() == now_local.date()
+        ):
+            start_utc = local_to_utc_naive(start_time, tz_offset_minutes)
+            if start_utc - timedelta(minutes=reminder_minutes) < now_utc - timedelta(seconds=30):
+                reminder_minutes = -1
+    else:
+        if end_time <= start_time:
+            return 'End time must be after start time', reminder_minutes
+        start_utc = local_to_utc_naive(start_time, tz_offset_minutes)
+        if enforce_future_start and start_utc < now_utc - timedelta(seconds=5):
+            return 'Events can only be scheduled in the future — please choose a future start date and time', reminder_minutes
+        if (
+            enforce_future_start
+            and recurrence == 'none'
+            and reminder_minutes > 0
+            and (start_utc - timedelta(minutes=reminder_minutes)) < now_utc - timedelta(seconds=30)
+        ):
+            return (
+                'Selected Reminder Alert time has already passed for this start time — '
+                'choose a shorter reminder or a later start time',
+                reminder_minutes,
+            )
+
+    if recurrence != 'none' and recurrence_until is not None:
+        if recurrence_until < start_time:
+            return 'Repeat-until date must be on or after the event start date', reminder_minutes
+        until_utc = local_to_utc_naive(recurrence_until, tz_offset_minutes)
+        if until_utc < now_utc:
+            return 'Repeat-until date must be in the future', reminder_minutes
+
+    return None, reminder_minutes
 
 
 @api_bp.route('/events', methods=['GET'])
@@ -112,9 +186,6 @@ def create_event():
         start_time = start_time.replace(hour=0, minute=0, second=0, microsecond=0)
         end_time = end_time.replace(hour=23, minute=59, second=59, microsecond=0)
 
-    if end_time < start_time:
-        return jsonify({'error': 'End time must be after start time'}), 400
-
     category = (data.get('category') or 'together').strip().lower()
     if category not in VALID_CATEGORIES:
         category = 'together'
@@ -137,10 +208,20 @@ def create_event():
     except (TypeError, ValueError):
         reminder_minutes = 15
 
-    try:
-        tz_offset_minutes = max(-840, min(840, int(data.get('tz_offset_minutes', 0))))
-    except (TypeError, ValueError):
-        tz_offset_minutes = 0
+    tz_offset_minutes = _clamp_tz_offset(data.get('tz_offset_minutes', 0))
+
+    chron_err, reminder_minutes = _validate_event_chronology(
+        start_time=start_time,
+        end_time=end_time,
+        all_day=all_day,
+        recurrence=recurrence,
+        recurrence_until=recurrence_until,
+        reminder_minutes=reminder_minutes,
+        tz_offset_minutes=tz_offset_minutes,
+        enforce_future_start=True,
+    )
+    if chron_err:
+        return jsonify({'error': chron_err}), 400
 
     event = Event(
         calendar_id=calendar_id,
@@ -181,6 +262,8 @@ def update_event(event_id: int):
         return jsonify({'error': 'Event not found'}), 404
 
     old_calendar_id = event.calendar_id
+    original_start_time = event.start_time
+    original_all_day = event.all_day
     _, _, err = require_calendar_access(old_calendar_id, user.id)
     if err:
         return err
@@ -230,9 +313,6 @@ def update_event(event_id: int):
         event.start_time = event.start_time.replace(hour=0, minute=0, second=0, microsecond=0)
         event.end_time = event.end_time.replace(hour=23, minute=59, second=59, microsecond=0)
 
-    if event.end_time < event.start_time:
-        return jsonify({'error': 'End time must be after start time'}), 400
-
     if 'recurrence' in data:
         rec = (data.get('recurrence') or 'none').strip().lower()
         if rec in VALID_RECURRENCES:
@@ -259,15 +339,48 @@ def update_event(event_id: int):
             pass
 
     if 'tz_offset_minutes' in data:
-        try:
-            event.tz_offset_minutes = max(-840, min(840, int(data['tz_offset_minutes'])))
-        except (TypeError, ValueError):
-            pass
+        event.tz_offset_minutes = _clamp_tz_offset(data['tz_offset_minutes'])
+
+    start_was_changed = (
+        event.start_time != original_start_time
+        or event.all_day != original_all_day
+    )
+    chron_err, resolved_rem = _validate_event_chronology(
+        start_time=event.start_time,
+        end_time=event.end_time,
+        all_day=event.all_day,
+        recurrence=event.recurrence or 'none',
+        recurrence_until=event.recurrence_until,
+        reminder_minutes=event.reminder_minutes,
+        tz_offset_minutes=event.tz_offset_minutes or 0,
+        enforce_future_start=start_was_changed,
+    )
+    if chron_err:
+        db.session.rollback()
+        return jsonify({'error': chron_err}), 400
+    event.reminder_minutes = resolved_rem
 
     event.updated_at = utcnow_naive()
     db.session.commit()
 
     schedule_event_reminder(event)
+    cal = db.session.get(Calendar, event.calendar_id)
+    cal_emoji = cal.emoji if cal and cal.emoji else '🗓️'
+    cal_name = cal.name if cal else 'Shared Calendar'
+    when_label = (
+        f'{event.start_time.strftime("%b %d")} · All day'
+        if event.all_day
+        else f'{event.start_time.strftime("%b %d, %I:%M %p").lstrip("0")}'
+    )
+    notify_partners_activity(
+        calendar_id=event.calendar_id,
+        actor_id=user.id,
+        title=f'{cal_emoji} {user.display_name} updated "{event.title}"',
+        body=f'{when_label} · {cal_name}',
+        tag=f'calindar-partner-upd-ev-{event.id}',
+        kind='partner_event_updated',
+        extra={'event_id': event.id},
+    )
 
     payload = event.to_dict()
     if old_calendar_id != event.calendar_id:
@@ -301,12 +414,25 @@ def delete_event(event_id: int):
 
     cal_id = event.calendar_id
     title = event.title
-    _, _, err = require_calendar_access(cal_id, user.id)
+    cal, _, err = require_calendar_access(cal_id, user.id)
     if err:
         return err
 
+    cal_emoji = cal.emoji if cal and cal.emoji else '🗓️'
+    cal_name = cal.name if cal else 'Shared Calendar'
+
     db.session.delete(event)
     db.session.commit()
+
+    notify_partners_activity(
+        calendar_id=cal_id,
+        actor_id=user.id,
+        title=f'{cal_emoji} {user.display_name} removed "{title}"',
+        body=f'Removed from {cal_name}',
+        tag=f'calindar-partner-del-ev-{event_id}',
+        kind='partner_event_deleted',
+        extra={'event_id': event_id},
+    )
 
     socketio.emit(
         'event_deleted',
@@ -359,7 +485,7 @@ def list_notes():
 @login_required
 def create_note(calendar_id: int):
     user: User = g.current_user
-    _, _, err = require_calendar_access(calendar_id, user.id)
+    cal, _, err = require_calendar_access(calendar_id, user.id)
     if err:
         return err
 
@@ -368,17 +494,17 @@ def create_note(calendar_id: int):
     if not text:
         return jsonify({'error': 'Reminder text is required'}), 400
 
+    tz_offset_minutes = _clamp_tz_offset(data.get('tz_offset_minutes', 0))
+
     due_at = None
     if data.get('due_at'):
         try:
             due_at = parse_local_datetime(data['due_at'])
         except ValueError:
             return jsonify({'error': 'Invalid due date/time'}), 400
-
-    try:
-        tz_offset_minutes = max(-840, min(840, int(data.get('tz_offset_minutes', 0))))
-    except (TypeError, ValueError):
-        tz_offset_minutes = 0
+        due_utc = local_to_utc_naive(due_at, tz_offset_minutes)
+        if due_utc < utcnow_naive() - timedelta(seconds=5):
+            return jsonify({'error': 'Reminder alert time must be in the future'}), 400
 
     note = SharedNote(
         calendar_id=calendar_id,
@@ -391,6 +517,17 @@ def create_note(calendar_id: int):
     db.session.commit()
 
     schedule_note_reminder(note)
+    cal_emoji = cal.emoji if cal and cal.emoji else '📝'
+    cal_name = cal.name if cal else 'Shared Calendar'
+    notify_partners_activity(
+        calendar_id=calendar_id,
+        actor_id=user.id,
+        title=f'{cal_emoji} {user.display_name} added a reminder',
+        body=f'"{note.text}" · {cal_name}',
+        tag=f'calindar-partner-note-{note.id}',
+        kind='partner_note_created',
+        extra={'note_id': note.id},
+    )
 
     payload = note.to_dict()
     socketio.emit(
@@ -413,6 +550,7 @@ def update_note(note_id: int):
     if err:
         return err
 
+    original_due_at = note.due_at
     data = request.get_json(silent=True) or {}
     if 'text' in data:
         txt = (data.get('text') or '').strip()
@@ -420,20 +558,22 @@ def update_note(note_id: int):
             return jsonify({'error': 'Reminder text cannot be empty'}), 400
         note.text = txt[:280]
 
+    if 'tz_offset_minutes' in data:
+        note.tz_offset_minutes = _clamp_tz_offset(data['tz_offset_minutes'])
+
     if 'due_at' in data:
         if data['due_at']:
             try:
-                note.due_at = parse_local_datetime(data['due_at'])
+                new_due = parse_local_datetime(data['due_at'])
             except ValueError:
                 return jsonify({'error': 'Invalid due date/time'}), 400
+            if new_due != original_due_at:
+                due_utc = local_to_utc_naive(new_due, note.tz_offset_minutes or 0)
+                if due_utc < utcnow_naive() - timedelta(seconds=5):
+                    return jsonify({'error': 'Reminder alert time must be in the future'}), 400
+            note.due_at = new_due
         else:
             note.due_at = None
-
-    if 'tz_offset_minutes' in data:
-        try:
-            note.tz_offset_minutes = max(-840, min(840, int(data['tz_offset_minutes'])))
-        except (TypeError, ValueError):
-            pass
 
     if 'completed' in data:
         note.completed = bool(data['completed'])

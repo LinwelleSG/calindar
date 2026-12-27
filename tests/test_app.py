@@ -170,12 +170,18 @@ class CalindarTestCase(unittest.TestCase):
         self.assertEqual(join_res.status_code, 201)
         self.assertEqual(join_res.get_json()['calendar']['members_count'], 2)
 
+        from datetime import timedelta
+        from app.models import utcnow_naive
+
+        future_base = utcnow_naive().replace(microsecond=0) + timedelta(days=3)
+        future_anniv = future_base + timedelta(days=5)
+
         self.assertEqual(self.stranger.get(f'/api/calendars/{cal_id}/events').status_code, 403)
         self.assertEqual(self.stranger.post('/api/events', json={
             'calendar_id': cal_id,
             'title': 'Intrusion',
-            'start_time': '2026-12-26T18:00:00',
-            'end_time': '2026-12-26T19:00:00',
+            'start_time': future_base.strftime('%Y-%m-%dT18:00:00'),
+            'end_time': future_base.strftime('%Y-%m-%dT19:00:00'),
         }).status_code, 403)
 
         ev1 = self.maya.post('/api/events', json={
@@ -183,8 +189,8 @@ class CalindarTestCase(unittest.TestCase):
             'title': 'Our Anniversary',
             'category': 'celebration',
             'all_day': True,
-            'start_time': '2026-12-28T00:00:00',
-            'end_time': '2026-12-28T23:59:59',
+            'start_time': future_anniv.strftime('%Y-%m-%dT00:00:00'),
+            'end_time': future_anniv.strftime('%Y-%m-%dT23:59:59'),
             'recurrence': 'yearly',
             'reminder_minutes': 1440,
         })
@@ -196,13 +202,14 @@ class CalindarTestCase(unittest.TestCase):
             'location': 'Downtown',
             'category': 'together',
             'all_day': False,
-            'start_time': '2026-12-26T19:30:00',
-            'end_time': '2026-12-26T21:30:00',
+            'start_time': future_base.strftime('%Y-%m-%dT19:30:00'),
+            'end_time': future_base.strftime('%Y-%m-%dT21:30:00'),
             'reminder_minutes': 30,
         })
         self.assertEqual(ev2.status_code, 201)
         ev2_id = ev2.get_json()['id']
         self.assertEqual(ev2.get_json()['creator']['display_name'], 'Alex')
+        self.assertIsNotNone(ev2.get_json()['created_by_id'])
 
         # Both partners see both events via /api/events and single-request /api/workspace
         maya_events = self.maya.get('/api/events').get_json()
@@ -217,7 +224,7 @@ class CalindarTestCase(unittest.TestCase):
 
         note_res = self.maya.post(f'/api/calendars/{cal_id}/notes', json={
             'text': 'Pick up flowers & sparkling water',
-            'due_at': '2026-12-26T17:00:00',
+            'due_at': future_base.strftime('%Y-%m-%dT17:00:00'),
         })
         self.assertEqual(note_res.status_code, 201)
         note_id = note_res.get_json()['id']
@@ -257,11 +264,17 @@ class CalindarTestCase(unittest.TestCase):
         maya_ws.get_received()
         alex_ws.get_received()
 
+        from datetime import timedelta
+        from app.models import utcnow_naive
+
+        trip_start = utcnow_naive() + timedelta(days=2)
+        trip_end = trip_start + timedelta(days=1, hours=9)
+
         self.maya.post('/api/events', json={
             'calendar_id': cal['id'],
             'title': 'Weekend Roadtrip',
-            'start_time': '2026-12-27T09:00:00',
-            'end_time': '2026-12-28T18:00:00',
+            'start_time': trip_start.strftime('%Y-%m-%dT09:00:00'),
+            'end_time': trip_end.strftime('%Y-%m-%dT18:00:00'),
         })
 
         alex_received = alex_ws.get_received()
@@ -448,10 +461,14 @@ class CalindarTestCase(unittest.TestCase):
         self.assertIn('Test Alert', delivered_pushes[0]['payload']['title'])
         delivered_pushes.clear()
 
-        # Create shared calendar & join partner
+        # Create shared calendar & join partner (joining immediately notifies Maya!)
         cal = self.maya.post('/api/calendars', json={'name': 'Maya & Alex'}).get_json()
         cal_id = cal['id']
         self.alex.post('/api/calendars/join', json={'share_code': cal['share_code']})
+        self.assertEqual(len(delivered_pushes), 1)
+        self.assertEqual(delivered_pushes[0]['payload']['kind'], 'partner_joined_calendar')
+        self.assertEqual(delivered_pushes[0]['endpoint'], 'https://fcm.googleapis.com/fcm/send/maya-phone-1')
+        delivered_pushes.clear()
 
         # Simulate user in UTC+8 (JS Date.getTimezoneOffset() == -480)
         tz_off = -480
@@ -508,9 +525,12 @@ class CalindarTestCase(unittest.TestCase):
         self.assertIn('📍 Osteria', delivered_pushes[0]['payload']['body'])
         delivered_pushes.clear()
 
-        # User edits Reminder Alert from 15 minutes before -> 5 minutes before:
+        # User edits Reminder Alert from 15 minutes before -> 5 minutes before (notifies Alex of event update!):
         upd_res = self.maya.put(f'/api/events/{ev_15_id}', json={'reminder_minutes': 5})
         self.assertEqual(upd_res.status_code, 200)
+        self.assertEqual(len(delivered_pushes), 1)
+        self.assertEqual(delivered_pushes[0]['payload']['kind'], 'partner_event_updated')
+        delivered_pushes.clear()
 
         # An older queued message for reminder_minutes=15 is safely ignored because reminder changed to 5
         stale_sent = process_queue_message({
@@ -544,8 +564,9 @@ class CalindarTestCase(unittest.TestCase):
         delivered_pushes.clear()
 
         # 3. Event with "At time of event" (reminder_minutes = 0) starting right now dispatches immediately!
-        now_start_str = (now_local_utc8 + timedelta(seconds=1)).strftime('%Y-%m-%dT%H:%M:%S')
-        now_end_str = (now_local_utc8 + timedelta(hours=1)).strftime('%Y-%m-%dT%H:%M:%S')
+        live_now_local = (utcnow_naive() - timedelta(minutes=tz_off)).replace(microsecond=0)
+        now_start_str = (live_now_local + timedelta(seconds=1)).strftime('%Y-%m-%dT%H:%M:%S')
+        now_end_str = (live_now_local + timedelta(hours=1)).strftime('%Y-%m-%dT%H:%M:%S')
         ev_zero_res = self.alex.post('/api/events', json={
             'calendar_id': cal_id,
             'title': 'Call Each Other',
@@ -563,7 +584,7 @@ class CalindarTestCase(unittest.TestCase):
         delivered_pushes.clear()
 
         # 4. Timed Shared Reminder (SharedNote) in UTC+8 dispatches to both partners via sweep/queue
-        due_now_str = now_local_utc8.strftime('%Y-%m-%dT%H:%M:%S')
+        due_now_str = (live_now_local + timedelta(seconds=1)).strftime('%Y-%m-%dT%H:%M:%S')
         note_res = self.maya.post(f'/api/calendars/{cal_id}/notes', json={
             'text': 'Pick up anniversary cake',
             'due_at': due_now_str,
@@ -571,9 +592,9 @@ class CalindarTestCase(unittest.TestCase):
         })
         self.assertEqual(note_res.status_code, 201)
         self.assertIsNotNone(db.session.get(SharedNote, note_res.get_json()['id']))
-        # Immediate due window fired on create; sweep won't duplicate it
-        self.assertEqual(len(delivered_pushes), 2)
-        self.assertIn('Pick up anniversary cake', delivered_pushes[0]['payload']['body'])
+        # 2 immediate due-time reminder pushes + 1 partner_note_created push to Alex = 3
+        self.assertEqual(len(delivered_pushes), 3)
+        self.assertTrue(any('Pick up anniversary cake' in p['payload']['body'] for p in delivered_pushes))
         self.assertEqual(sweep_due_and_upcoming_reminders(self.app), 0)
 
         # Unsubscribe Maya's device
@@ -582,6 +603,158 @@ class CalindarTestCase(unittest.TestCase):
         })
         self.assertEqual(unsub.status_code, 200)
         self.assertEqual(self.maya.get('/api/push/status').get_json()['subscribed_devices'], 0)
+
+    def test_future_only_chronology_and_edge_case_validations(self):
+        from datetime import timedelta
+        from app.models import utcnow_naive
+
+        self._register(self.maya, 'maya', 'pass1234', 'Maya')
+        self._register(self.alex, 'alex', 'pass1234', 'Alex')
+
+        cal = self.maya.post('/api/calendars', json={'name': 'Future Space', 'emoji': '💼'}).get_json()
+        self.assertEqual(cal['emoji'], '💼')
+        cal_id = cal['id']
+        self.alex.post('/api/calendars/join', json={'share_code': cal['share_code']})
+
+        tz_off = -480  # UTC+8
+        now_local = (utcnow_naive() - timedelta(minutes=tz_off)).replace(microsecond=0)
+
+        # 1. Past timed event is rejected (400)
+        past_timed = self.maya.post('/api/events', json={
+            'calendar_id': cal_id,
+            'title': 'Past Meeting',
+            'start_time': (now_local - timedelta(minutes=10)).strftime('%Y-%m-%dT%H:%M:%S'),
+            'end_time': (now_local + timedelta(minutes=50)).strftime('%Y-%m-%dT%H:%M:%S'),
+            'reminder_minutes': -1,
+            'tz_offset_minutes': tz_off,
+        })
+        self.assertEqual(past_timed.status_code, 400)
+        self.assertIn('future', past_timed.get_json()['error'].lower())
+
+        # 2. Past all-day event (yesterday) is rejected (400), while today's all-day event succeeds (201)
+        yesterday_all_day = self.maya.post('/api/events', json={
+            'calendar_id': cal_id,
+            'title': 'Yesterday Trip',
+            'all_day': True,
+            'start_time': (now_local - timedelta(days=1)).strftime('%Y-%m-%dT00:00:00'),
+            'end_time': (now_local - timedelta(days=1)).strftime('%Y-%m-%dT23:59:59'),
+            'tz_offset_minutes': tz_off,
+        })
+        self.assertEqual(yesterday_all_day.status_code, 400)
+
+        today_all_day = self.maya.post('/api/events', json={
+            'calendar_id': cal_id,
+            'title': 'Today Milestone',
+            'all_day': True,
+            'start_time': now_local.strftime('%Y-%m-%dT00:00:00'),
+            'end_time': now_local.strftime('%Y-%m-%dT23:59:59'),
+            'reminder_minutes': 15,
+            'tz_offset_minutes': tz_off,
+        })
+        self.assertEqual(today_all_day.status_code, 201)
+        # Midnight today has already passed, so non-recurring today all-day auto-clamps reminder_minutes to -1
+        self.assertEqual(today_all_day.get_json()['reminder_minutes'], -1)
+
+        # 3. Zero-duration timed event (end_time == start_time) is rejected (400)
+        same_ts = (now_local + timedelta(hours=2)).strftime('%Y-%m-%dT%H:%M:%S')
+        zero_dur = self.maya.post('/api/events', json={
+            'calendar_id': cal_id,
+            'title': 'Zero Duration',
+            'start_time': same_ts,
+            'end_time': same_ts,
+            'reminder_minutes': -1,
+            'tz_offset_minutes': tz_off,
+        })
+        self.assertEqual(zero_dur.status_code, 400)
+
+        # 4. Event starting in 10 minutes with a 1-day-before reminder (already passed!) is rejected (400)
+        impossible_rem = self.maya.post('/api/events', json={
+            'calendar_id': cal_id,
+            'title': 'Soon Coffee',
+            'start_time': (now_local + timedelta(minutes=10)).strftime('%Y-%m-%dT%H:%M:%S'),
+            'end_time': (now_local + timedelta(minutes=70)).strftime('%Y-%m-%dT%H:%M:%S'),
+            'reminder_minutes': 1440,
+            'tz_offset_minutes': tz_off,
+        })
+        self.assertEqual(impossible_rem.status_code, 400)
+        self.assertIn('reminder', impossible_rem.get_json()['error'].lower())
+
+        # 5. Recurring event with recurrence_until BEFORE start_time is rejected (400)
+        bad_until = self.maya.post('/api/events', json={
+            'calendar_id': cal_id,
+            'title': 'Weekly Gym',
+            'start_time': (now_local + timedelta(days=5)).strftime('%Y-%m-%dT09:00:00'),
+            'end_time': (now_local + timedelta(days=5)).strftime('%Y-%m-%dT10:00:00'),
+            'recurrence': 'weekly',
+            'recurrence_until': (now_local + timedelta(days=2)).strftime('%Y-%m-%dT23:59:59'),
+            'reminder_minutes': 15,
+            'tz_offset_minutes': tz_off,
+        })
+        self.assertEqual(bad_until.status_code, 400)
+
+        # 6. Rescheduling an existing future event's start_time into the past is rejected (400)
+        valid_ev = self.maya.post('/api/events', json={
+            'calendar_id': cal_id,
+            'title': 'Future Dinner',
+            'start_time': (now_local + timedelta(hours=4)).strftime('%Y-%m-%dT%H:%M:%S'),
+            'end_time': (now_local + timedelta(hours=6)).strftime('%Y-%m-%dT%H:%M:%S'),
+            'reminder_minutes': 15,
+            'tz_offset_minutes': tz_off,
+        })
+        self.assertEqual(valid_ev.status_code, 201)
+        valid_ev_id = valid_ev.get_json()['id']
+
+        move_to_past = self.maya.put(f'/api/events/{valid_ev_id}', json={
+            'start_time': (now_local - timedelta(hours=2)).strftime('%Y-%m-%dT%H:%M:%S'),
+            'end_time': (now_local - timedelta(hours=1)).strftime('%Y-%m-%dT%H:%M:%S'),
+            'tz_offset_minutes': tz_off,
+        })
+        self.assertEqual(move_to_past.status_code, 400)
+
+        # 7. SharedNote with past due_at is rejected (400)
+        past_note = self.maya.post(f'/api/calendars/{cal_id}/notes', json={
+            'text': 'Late task',
+            'due_at': (now_local - timedelta(minutes=15)).strftime('%Y-%m-%dT%H:%M:%S'),
+            'tz_offset_minutes': tz_off,
+        })
+        self.assertEqual(past_note.status_code, 400)
+
+        # 8. transfer-ownership rejects invalid/self IDs cleanly with 400 (never 500)
+        self.assertEqual(
+            self.maya.post(f'/api/calendars/{cal_id}/transfer-ownership', json={'new_owner_id': 'not-an-int'}).status_code,
+            400,
+        )
+        maya_id = self.maya.get('/api/auth/me').get_json()['user']['id']
+        self.assertEqual(
+            self.maya.post(f'/api/calendars/{cal_id}/transfer-ownership', json={'new_owner_id': maya_id}).status_code,
+            400,
+        )
+
+        # 9. Signing out of one device unsubscribes ONLY that device's push endpoint
+        self.maya.post('/api/push/subscribe', json={
+            'subscription': {
+                'endpoint': 'https://fcm.googleapis.com/fcm/send/maya-shared-laptop',
+                'keys': {'p256dh': 'k1', 'auth': 'a1'},
+            }
+        })
+        self.maya.post('/api/push/subscribe', json={
+            'subscription': {
+                'endpoint': 'https://fcm.googleapis.com/fcm/send/maya-personal-phone',
+                'keys': {'p256dh': 'k2', 'auth': 'a2'},
+            }
+        })
+        self.assertEqual(self.maya.get('/api/push/status').get_json()['subscribed_devices'], 2)
+
+        out = self.maya.post('/api/auth/logout', json={
+            'endpoint': 'https://fcm.googleapis.com/fcm/send/maya-shared-laptop',
+        })
+        self.assertEqual(out.status_code, 200)
+        self.assertTrue(out.get_json()['unsubscribed_device'])
+
+        self.maya.post('/api/auth/login', json={'username': 'maya', 'password': 'pass1234'})
+        status_after = self.maya.get('/api/push/status').get_json()
+        self.assertEqual(status_after['subscribed_devices'], 1)
+        self.assertTrue(status_after['devices'][0]['endpoint_tail'].endswith('personal-phone'))
 
 
 if __name__ == '__main__':

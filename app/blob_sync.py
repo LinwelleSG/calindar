@@ -186,9 +186,12 @@ def register_blob_sync(app: Flask, db) -> None:
             return response
         if (
             request.path.startswith('/api/')
-            and request.path != '/api/auth/logout'
             and request.method in ('POST', 'PUT', 'PATCH', 'DELETE')
             and response.status_code < 400
         ):
+            if request.path == '/api/auth/logout':
+                body = response.get_json(silent=True) or {}
+                if not body.get('unsubscribed_device'):
+                    return response
             push_latest_snapshot(app, db)
         return response

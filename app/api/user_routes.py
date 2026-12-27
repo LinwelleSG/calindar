@@ -2,7 +2,7 @@ import random
 import re
 from flask import g, jsonify, request, session
 from sqlalchemy import func
-from app.models import AVATAR_PALETTE, User, db, utcnow_naive
+from app.models import AVATAR_PALETTE, PushSubscription, User, db, utcnow_naive
 from app.security import rate_limit
 from . import api_bp
 from .auth_utils import get_session_user, login_required
@@ -123,8 +123,16 @@ def login():
 
 @api_bp.route('/auth/logout', methods=['POST'])
 def logout():
+    user_id = session.get('user_id')
+    data = request.get_json(silent=True) or {}
+    endpoint = (data.get('endpoint') or '').strip()
+    removed = 0
+    if user_id and endpoint:
+        removed = PushSubscription.query.filter_by(user_id=user_id, endpoint=endpoint).delete()
+        if removed:
+            db.session.commit()
     session.clear()
-    return jsonify({'message': 'Signed out'}), 200
+    return jsonify({'message': 'Signed out', 'unsubscribed_device': bool(removed)}), 200
 
 
 @api_bp.route('/auth/profile', methods=['PATCH'])
@@ -151,6 +159,8 @@ def update_profile():
         new_pw = data.get('new_password') or ''
         if len(new_pw) < 4:
             return jsonify({'error': 'New password must be at least 4 characters'}), 400
+        if len(new_pw) > 128:
+            return jsonify({'error': 'New password is too long'}), 400
         user.set_password(new_pw)
 
     user.last_active = utcnow_naive()

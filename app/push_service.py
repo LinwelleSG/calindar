@@ -302,6 +302,31 @@ def notify_partners_event_added(event: Event, actor_id: int, actor_display_name:
     return send_web_push_to_subscriptions(partner_subs, payload, app=app)
 
 
+def notify_partners_activity(
+    calendar_id: int,
+    actor_id: int,
+    title: str,
+    body: str,
+    tag: str,
+    kind: str = 'partner_activity',
+    extra: dict | None = None,
+    app: Flask | None = None,
+) -> int:
+    """Send an instant Web Push notification to partner devices on shared calendar updates."""
+    partner_subs = get_calendar_member_subscriptions(calendar_id, exclude_user_id=actor_id)
+    if not partner_subs:
+        return 0
+    payload = {
+        'title': title,
+        'body': body,
+        'tag': tag,
+        'url': '/',
+        'kind': kind,
+        **(extra or {}),
+    }
+    return send_web_push_to_subscriptions(partner_subs, payload, app=app)
+
+
 def _already_dispatched(dispatch_key: str) -> bool:
     return ReminderDispatchLog.query.filter_by(dispatch_key=dispatch_key).first() is not None
 

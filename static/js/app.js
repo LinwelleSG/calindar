@@ -36,6 +36,10 @@
         return `${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
     }
 
+    function toDateTimeLocalValue(d) {
+        return `${toDateInputValue(d)}T${toTimeInputValue(d)}`;
+    }
+
     function parseLocalISO(str) {
         if (!str) return null;
         const clean = str.endsWith('Z') ? str.slice(0, -1) : str;
@@ -303,13 +307,14 @@
                     if (p.dispatch_key) {
                         this.markReminderFired(p.dispatch_key);
                     }
-                    if (p.kind === 'partner_event_created' && p.event_id) {
+                    const kind = String(p.kind || '');
+                    if (kind === 'partner_event_created' && p.event_id) {
                         const evId = Number(p.event_id);
                         this.seenPartnerEventNotifs.add(evId);
                         this.knownEventIds.add(evId);
-                        if (this.user && navigator.onLine) {
-                            this.refreshAllData().catch(() => {});
-                        }
+                    }
+                    if (kind.startsWith('partner_') && this.user && navigator.onLine) {
+                        this.refreshAllData().catch(() => {});
                     }
                     this.toast(p.body || 'Reminder time reached', 'reminder', p.title || '🔔 Reminder', 9500);
                     this.playSoftChime();
@@ -1121,8 +1126,21 @@
         }
 
         async handleLogout() {
+            let endpoint = this.pushEndpoint;
             try {
-                await this.api('/api/auth/logout', { method: 'POST' });
+                if (!endpoint && 'serviceWorker' in navigator) {
+                    const reg = await navigator.serviceWorker.getRegistration('/');
+                    const sub = await reg?.pushManager?.getSubscription();
+                    if (sub) endpoint = sub.endpoint;
+                }
+            } catch {
+                // ignore
+            }
+            try {
+                await this.api('/api/auth/logout', {
+                    method: 'POST',
+                    body: { endpoint: endpoint || '' },
+                });
             } catch {
                 // ignore
             }
@@ -1232,9 +1250,10 @@
                     for (const ev of this.events) {
                         if (!this.knownEventIds.has(ev.id)) {
                             this.knownEventIds.add(ev.id);
+                            const creatorId = ev.created_by_id ?? ev.creator?.id;
                             if (
-                                ev.created_by_id &&
-                                ev.created_by_id !== this.user?.id &&
+                                creatorId &&
+                                creatorId !== this.user?.id &&
                                 !this.seenPartnerEventNotifs.has(ev.id)
                             ) {
                                 this.seenPartnerEventNotifs.add(ev.id);
@@ -1627,6 +1646,10 @@
             return s;
         }
 
+        isPastCalendarDay(d) {
+            return startOfDay(d).getTime() < startOfDay(new Date()).getTime();
+        }
+
         renderCalendarCanvas() {
             const canvas = document.getElementById('calendarCanvas');
             if (this.viewMode === 'month') {
@@ -1690,6 +1713,7 @@
                 const isOutside = cellDate.getMonth() !== month;
                 const isToday = isSameDay(cellDate, today);
                 const isSelected = isSameDay(cellDate, this.selectedDate);
+                const isPastDay = this.isPastCalendarDay(cellDate);
 
                 const dayOccs = occurrences.filter(occ => occurrenceOverlapsDay(occ, cellDate));
                 const visibleOccs = dayOccs.slice(0, 3);
@@ -1716,9 +1740,11 @@
                     <div class="day-cell ${isOutside ? 'outside' : ''} ${isToday ? 'today' : ''} ${isSelected ? 'selected' : ''}" data-date="${dateIso}">
                         <div class="day-cell-top">
                             <span class="day-num">${cellDate.getDate()}</span>
-                            <button type="button" class="day-quick-add" data-quick-add="${dateIso}" title="Add event on ${dateIso}">
-                                <i class="fa-solid fa-plus"></i>
-                            </button>
+                            ${!isPastDay ? `
+                                <button type="button" class="day-quick-add" data-quick-add="${dateIso}" title="Add event on ${dateIso}">
+                                    <i class="fa-solid fa-plus"></i>
+                                </button>
+                            ` : ''}
                         </div>
                         <div class="day-pills">
                             ${pillsHtml}
@@ -1749,9 +1775,11 @@
                 <div id="mobileInlineDayPanel" class="mobile-inline-day">
                     <div class="mobile-inline-day-head">
                         <h3>${escapeHtml(selTitle)}</h3>
-                        <button type="button" class="btn btn-subtle btn-sm" id="mobileInlineAddBtn">
-                            <i class="fa-solid fa-plus"></i> Add Plan
-                        </button>
+                        ${!this.isPastCalendarDay(sel) ? `
+                            <button type="button" class="btn btn-subtle btn-sm" id="mobileInlineAddBtn">
+                                <i class="fa-solid fa-plus"></i> Add Plan
+                            </button>
+                        ` : ''}
                     </div>
                     <div class="day-timeline">
                         ${this.renderDayTimelineHtml(selectedDayOccs)}
@@ -1782,6 +1810,12 @@
                 cell.addEventListener('dblclick', () => {
                     const clickedDate = parseLocalISO(`${cell.dataset.date}T00:00:00`);
                     this.selectedDate = clickedDate;
+                    if (this.isPastCalendarDay(clickedDate)) {
+                        this.toast('Events can only be scheduled for today or future dates', 'info');
+                        this.renderCalendarCanvas();
+                        this.renderInspector();
+                        return;
+                    }
                     this.openEventModal(null, clickedDate);
                 });
             });
@@ -1834,9 +1868,11 @@
                                 <span class="week-col-dayname">${SHORT_DAYS[d.getDay()]}</span>
                                 <span class="week-col-date">${SHORT_MONTHS[d.getMonth()]} ${d.getDate()}</span>
                             </div>
-                            <button type="button" class="icon-btn-sm" data-quick-add="${dateIso}" title="Add event">
-                                <i class="fa-solid fa-plus"></i>
-                            </button>
+                            ${!this.isPastCalendarDay(d) ? `
+                                <button type="button" class="icon-btn-sm" data-quick-add="${dateIso}" title="Add event">
+                                    <i class="fa-solid fa-plus"></i>
+                                </button>
+                            ` : ''}
                         </div>
                         <div class="week-col-body">${cardsHtml}</div>
                     </div>
@@ -1915,7 +1951,7 @@
                     <div class="agenda-day-group">
                         <div class="agenda-day-header">
                             <span>${escapeHtml(label)}</span>
-                            <button type="button" class="text-btn" data-quick-add="${dateKey}">+ Add</button>
+                            ${!this.isPastCalendarDay(d) ? `<button type="button" class="text-btn" data-quick-add="${dateKey}">+ Add</button>` : ''}
                         </div>
                         ${items.map(occ => {
                             const cat = CATEGORY_META[occ.category] || CATEGORY_META.together;
@@ -1963,6 +1999,8 @@
             const sel = this.selectedDate;
             document.getElementById('selectedDayEyebrow').textContent = isSameDay(sel, today) ? 'Today' : `${sel.getFullYear()}`;
             document.getElementById('selectedDayTitle').textContent = `${SHORT_DAYS[sel.getDay()]}, ${SHORT_MONTHS[sel.getMonth()]} ${sel.getDate()}`;
+            const addSelBtn = document.getElementById('addOnSelectedDayBtn');
+            if (addSelBtn) addSelBtn.hidden = this.isPastCalendarDay(sel);
 
             const dayOccs = expandEventsForRange(
                 this.getFilteredBaseEvents(),
@@ -1994,7 +2032,8 @@
                     if (n.due_at) {
                         const dt = parseLocalISO(n.due_at);
                         if (dt) {
-                            dueStr = `<span class="note-due-pill"><i class="fa-regular fa-bell"></i> ${SHORT_MONTHS[dt.getMonth()]} ${dt.getDate()}, ${formatReadableTime(dt)}</span>`;
+                            const isOverdue = !n.completed && dt.getTime() < Date.now();
+                            dueStr = `<span class="note-due-pill ${isOverdue ? 'overdue' : ''}"><i class="fa-regular fa-bell"></i> ${SHORT_MONTHS[dt.getMonth()]} ${dt.getDate()}, ${formatReadableTime(dt)}</span>`;
                         }
                     }
                     const calTag = this.activeCalendarId === 'all' ? `<span>${escapeHtml(n.calendar_emoji)} ${escapeHtml(n.calendar_name)}</span>` : '';
@@ -2402,10 +2441,16 @@
                 isEdit ? existing.calendar_id : null
             );
 
-            const baseDate = defaultDate || this.selectedDate || new Date();
+            const now = new Date();
+            const candidateDate = defaultDate || this.selectedDate || now;
+            const safeFutureDate = this.isPastCalendarDay(candidateDate) ? new Date(now) : new Date(candidateDate);
+
             if (isEdit) {
                 const st = parseLocalISO(existing.start_time);
                 const et = parseLocalISO(existing.end_time);
+                this._editingOriginalStartIso = existing.start_time;
+                this._editingOriginalAllDay = Boolean(existing.all_day);
+
                 document.getElementById('eventTitleInput').value = existing.title;
                 document.getElementById('eventCategorySelect').value = existing.category || 'together';
                 document.getElementById('eventAllDayCheck').checked = Boolean(existing.all_day);
@@ -2433,14 +2478,35 @@
                     attr.hidden = true;
                 }
             } else {
+                this._editingOriginalStartIso = null;
+                this._editingOriginalAllDay = null;
+
                 document.getElementById('eventTitleInput').value = '';
                 document.getElementById('eventCategorySelect').value = 'together';
                 document.getElementById('eventAllDayCheck').checked = false;
-                document.getElementById('eventStartDate').value = toDateInputValue(baseDate);
-                document.getElementById('eventEndDate').value = toDateInputValue(baseDate);
-                const nextHour = Math.min(22, Math.max(9, new Date().getHours() + 1));
-                document.getElementById('eventStartTime').value = `${pad2(nextHour)}:00`;
-                document.getElementById('eventEndTime').value = `${pad2(nextHour + 1)}:00`;
+
+                let defaultStartDt;
+                if (isSameDay(safeFutureDate, now)) {
+                    // Round (now + 20 min) up to the next clean 15-minute slot; rolls smoothly to tomorrow after 11:40 PM!
+                    const quarterMs = 15 * 60000;
+                    defaultStartDt = new Date(Math.ceil((now.getTime() + 20 * 60000) / quarterMs) * quarterMs);
+                } else {
+                    defaultStartDt = new Date(
+                        safeFutureDate.getFullYear(),
+                        safeFutureDate.getMonth(),
+                        safeFutureDate.getDate(),
+                        9,
+                        0,
+                        0,
+                        0
+                    );
+                }
+                const defaultEndDt = new Date(defaultStartDt.getTime() + 60 * 60000);
+
+                document.getElementById('eventStartDate').value = toDateInputValue(defaultStartDt);
+                document.getElementById('eventStartTime').value = toTimeInputValue(defaultStartDt);
+                document.getElementById('eventEndDate').value = toDateInputValue(defaultEndDt);
+                document.getElementById('eventEndTime').value = toTimeInputValue(defaultEndDt);
                 document.getElementById('eventRecurrenceSelect').value = 'none';
                 document.getElementById('eventRecurrenceUntil').value = '';
                 document.getElementById('eventReminderSelect').value = '15';
@@ -2453,21 +2519,160 @@
             this.openModal('eventModal');
         }
 
-        syncEventFormControls() {
+        syncEventFormControls(changedField = '') {
             const allDay = document.getElementById('eventAllDayCheck').checked;
             document.getElementById('eventStartTime').hidden = allDay;
             document.getElementById('eventEndTime').hidden = allDay;
 
             const rec = document.getElementById('eventRecurrenceSelect').value;
             document.getElementById('recurrenceUntilField').hidden = rec === 'none';
+
+            this.syncEventDateBounds(changedField);
+            this.syncAvailableReminderOptions();
             this.updateReminderPreviewHint();
+        }
+
+        syncEventDateBounds(changedField = '') {
+            const startDateInput = document.getElementById('eventStartDate');
+            const endDateInput = document.getElementById('eventEndDate');
+            const startTimeInput = document.getElementById('eventStartTime');
+            const endTimeInput = document.getElementById('eventEndTime');
+            const untilInput = document.getElementById('eventRecurrenceUntil');
+            const allDay = document.getElementById('eventAllDayCheck')?.checked;
+            const isEdit = Boolean(document.getElementById('eventFormId')?.value);
+            if (!startDateInput || !endDateInput || !startTimeInput || !endTimeInput) return;
+
+            const now = new Date();
+            const todayIso = toDateInputValue(now);
+
+            if (!isEdit) {
+                startDateInput.min = todayIso;
+                if (startDateInput.value && startDateInput.value < todayIso) {
+                    startDateInput.value = todayIso;
+                }
+            } else if (this._editingOriginalStartIso) {
+                const origDateIso = toDateInputValue(parseLocalISO(this._editingOriginalStartIso));
+                startDateInput.min = origDateIso < todayIso ? origDateIso : todayIso;
+            }
+
+            const sDate = startDateInput.value || todayIso;
+            endDateInput.min = sDate;
+            if (endDateInput.value < sDate) {
+                endDateInput.value = sDate;
+            }
+
+            if (untilInput) {
+                untilInput.min = sDate > todayIso ? sDate : todayIso;
+                if (untilInput.value && untilInput.value < untilInput.min) {
+                    untilInput.value = untilInput.min;
+                }
+            }
+
+            if (!allDay && (changedField === 'start' || endDateInput.value === sDate)) {
+                const sDt = parseLocalISO(`${sDate}T${startTimeInput.value || '09:00'}:00`);
+                const eDt = parseLocalISO(`${endDateInput.value}T${endTimeInput.value || '10:00'}:00`);
+                if (sDt && eDt && eDt <= sDt) {
+                    const bumpedEnd = new Date(sDt.getTime() + 60 * 60000);
+                    endDateInput.value = toDateInputValue(bumpedEnd);
+                    endTimeInput.value = toTimeInputValue(bumpedEnd);
+                }
+            }
+        }
+
+        syncAvailableReminderOptions() {
+            const remSel = document.getElementById('eventReminderSelect');
+            if (!remSel) return;
+
+            const allDay = document.getElementById('eventAllDayCheck')?.checked;
+            const rec = document.getElementById('eventRecurrenceSelect')?.value || 'none';
+            const startDate = document.getElementById('eventStartDate')?.value;
+            const startTime = document.getElementById('eventStartTime')?.value || '09:00';
+            const isEdit = Boolean(document.getElementById('eventFormId')?.value);
+
+            for (const opt of remSel.options) {
+                if (!opt.dataset.baseLabel) {
+                    opt.dataset.baseLabel = opt.textContent;
+                }
+            }
+
+            if (!startDate || rec !== 'none') {
+                for (const opt of remSel.options) {
+                    opt.disabled = false;
+                    opt.textContent = opt.dataset.baseLabel;
+                }
+                return;
+            }
+
+            const now = new Date();
+            const todayIso = toDateInputValue(now);
+
+            if (allDay && startDate === todayIso) {
+                for (const opt of remSel.options) {
+                    const val = Number(opt.value);
+                    opt.disabled = val >= 0;
+                    opt.textContent = val >= 0 ? `${opt.dataset.baseLabel} (today already started)` : opt.dataset.baseLabel;
+                }
+                if (Number(remSel.value) >= 0) {
+                    remSel.value = '-1';
+                }
+                return;
+            }
+
+            const startIso = allDay ? `${startDate}T00:00:00` : `${startDate}T${startTime}:00`;
+            const startDt = parseLocalISO(startIso);
+            if (!startDt || isNaN(startDt.getTime())) return;
+
+            const minsUntilStart = (startDt.getTime() - now.getTime()) / 60000;
+            if (isEdit && minsUntilStart < 0) {
+                // Historic event open for viewing/notes edit: leave dropdown as-is
+                for (const opt of remSel.options) {
+                    opt.disabled = false;
+                    opt.textContent = opt.dataset.baseLabel;
+                }
+                return;
+            }
+
+            let selectedDisabled = false;
+            for (const opt of remSel.options) {
+                const val = Number(opt.value);
+                const passed = val > 0 && minsUntilStart >= 0 && val > minsUntilStart + 0.4;
+                opt.disabled = passed;
+                opt.textContent = passed ? `${opt.dataset.baseLabel} (time passed)` : opt.dataset.baseLabel;
+                if (opt.selected && passed) {
+                    selectedDisabled = true;
+                }
+            }
+
+            if (selectedDisabled) {
+                // Step down to the largest valid reminder lead-time that is still in the future
+                let bestVal = '0';
+                for (const opt of remSel.options) {
+                    const val = Number(opt.value);
+                    if (!opt.disabled && val >= 0 && val >= Number(bestVal)) {
+                        bestVal = opt.value;
+                    }
+                }
+                remSel.value = bestVal;
+            }
         }
 
         updateReminderPreviewHint() {
             const hint = document.getElementById('reminderPreviewHint');
             if (!hint) return;
 
+            const allDay = document.getElementById('eventAllDayCheck')?.checked;
+            const startDate = document.getElementById('eventStartDate')?.value;
+            const startTime = document.getElementById('eventStartTime')?.value || '09:00';
+            const rec = document.getElementById('eventRecurrenceSelect')?.value || 'none';
             const reminderMinutes = Number(document.getElementById('eventReminderSelect')?.value ?? 15);
+            const now = new Date();
+
+            if (allDay && rec === 'none' && startDate === toDateInputValue(now) && reminderMinutes < 0) {
+                hint.textContent = '🔕 All-day event is for today — choose tomorrow or later for an advance alert.';
+                hint.classList.add('muted');
+                return;
+            }
+
             if (reminderMinutes < 0) {
                 hint.textContent = '🔕 No notification will be sent for this event.';
                 hint.classList.add('muted');
@@ -2475,10 +2680,6 @@
             }
 
             hint.classList.remove('muted');
-            const allDay = document.getElementById('eventAllDayCheck')?.checked;
-            const startDate = document.getElementById('eventStartDate')?.value;
-            const startTime = document.getElementById('eventStartTime')?.value || '09:00';
-            const rec = document.getElementById('eventRecurrenceSelect')?.value || 'none';
             if (!startDate) {
                 hint.textContent = '';
                 return;
@@ -2492,15 +2693,14 @@
             }
 
             const alertDt = new Date(startDt.getTime() - reminderMinutes * 60000);
-            const now = new Date();
 
-            if (rec === 'none' && startDt.getTime() < now.getTime() - 120000) {
-                hint.textContent = '⚠️ Event start time is in the past — choose a future time to receive an alert.';
+            if (rec === 'none' && !allDay && startDt.getTime() < now.getTime() - 5000) {
+                hint.textContent = '⚠️ Start time is in the past — please pick a future date and time.';
                 return;
             }
 
             if (rec === 'none' && alertDt.getTime() <= now.getTime()) {
-                hint.textContent = '🔔 Alert window is active now — notification will ring immediately upon saving!';
+                hint.textContent = '🔔 Alert will ring right at event start!';
                 return;
             }
 
@@ -2510,6 +2710,7 @@
         async handleEventSubmit(e) {
             e.preventDefault();
             const idVal = document.getElementById('eventFormId').value;
+            const isEdit = Boolean(idVal);
             const title = document.getElementById('eventTitleInput').value.trim();
             const calendar_id = Number(document.getElementById('eventCalendarSelect').value);
             const category = document.getElementById('eventCategorySelect').value;
@@ -2528,10 +2729,51 @@
             const end_time = all_day ? `${endDate}T23:59:59` : `${endDate}T${endTime}:00`;
             const startDt = parseLocalISO(start_time);
             const endDt = parseLocalISO(end_time);
+            const now = new Date();
+            const todayIso = toDateInputValue(now);
 
-            if (endDt < startDt) {
-                this.toast('End date/time must be after start date/time', 'error');
-                return;
+            const startChanged = !isEdit
+                || start_time !== this._editingOriginalStartIso
+                || all_day !== this._editingOriginalAllDay;
+
+            if (all_day) {
+                if (endDt < startDt) {
+                    this.toast('End date must be on or after start date', 'error');
+                    return;
+                }
+                if (startChanged && startDate < todayIso) {
+                    this.toast('Events cannot be scheduled on a past date — choose today or a future date', 'error');
+                    return;
+                }
+            } else {
+                if (endDt <= startDt) {
+                    this.toast('End time must be after start time', 'error');
+                    return;
+                }
+                if (startChanged && startDt.getTime() < now.getTime() - 5000) {
+                    this.toast('Events can only be scheduled in the future — please choose a future start time', 'error');
+                    return;
+                }
+                if (
+                    startChanged &&
+                    recurrence === 'none' &&
+                    reminder_minutes > 0 &&
+                    (startDt.getTime() - reminder_minutes * 60000) < now.getTime() - 30000
+                ) {
+                    this.toast('Selected Reminder Alert time has already passed — choose a shorter reminder', 'error');
+                    return;
+                }
+            }
+
+            if (recurrence !== 'none' && recurrenceUntilRaw) {
+                if (recurrenceUntilRaw < startDate) {
+                    this.toast('Repeat-until date must be on or after the event start date', 'error');
+                    return;
+                }
+                if (recurrenceUntilRaw < todayIso) {
+                    this.toast('Repeat-until date must be in the future', 'error');
+                    return;
+                }
             }
 
             // Ensure phone/browser Web Push subscription is registered BEFORE saving a reminded event
@@ -2623,6 +2865,13 @@
             }
 
             const dueIso = dueVal ? `${dueVal}:00` : null;
+            if (dueIso) {
+                const dueDt = parseLocalISO(dueIso);
+                if (!dueDt || isNaN(dueDt.getTime()) || dueDt.getTime() < Date.now() - 5000) {
+                    this.toast('Reminder alert time must be in the future', 'error');
+                    return;
+                }
+            }
             const tzOffset = dueIso
                 ? parseLocalISO(dueIso).getTimezoneOffset()
                 : new Date().getTimezoneOffset();
@@ -2711,6 +2960,10 @@
             const new_password = document.getElementById('profNewPw').value;
 
             const body = { display_name, avatar_color };
+            if (current_password && !new_password) {
+                this.toast('Enter a new password (at least 4 characters) or clear Current Password', 'error');
+                return;
+            }
             if (new_password) {
                 body.current_password = current_password;
                 body.new_password = new_password;
@@ -3221,27 +3474,21 @@
                 this.openEventModal();
             });
             document.getElementById('addOnSelectedDayBtn')?.addEventListener('click', () => this.openEventModal(null, this.selectedDate));
-            document.getElementById('eventAllDayCheck')?.addEventListener('change', () => this.syncEventFormControls());
-            document.getElementById('eventRecurrenceSelect')?.addEventListener('change', () => this.syncEventFormControls());
+            document.getElementById('eventAllDayCheck')?.addEventListener('change', () => this.syncEventFormControls('allday'));
+            document.getElementById('eventRecurrenceSelect')?.addEventListener('change', () => this.syncEventFormControls('recurrence'));
             document.getElementById('eventReminderSelect')?.addEventListener('change', () => this.updateReminderPreviewHint());
 
-            document.getElementById('eventStartDate')?.addEventListener('change', (e) => {
-                const endInput = document.getElementById('eventEndDate');
-                if (endInput.value < e.target.value) {
-                    endInput.value = e.target.value;
-                }
-                this.updateReminderPreviewHint();
+            document.getElementById('eventStartDate')?.addEventListener('change', () => {
+                this.syncEventFormControls('start');
             });
-            document.getElementById('eventStartTime')?.addEventListener('change', (e) => {
-                const sDate = document.getElementById('eventStartDate').value;
-                const eDate = document.getElementById('eventEndDate').value;
-                const eTimeInput = document.getElementById('eventEndTime');
-                if (sDate === eDate && eTimeInput.value <= e.target.value) {
-                    const [hh, mm] = e.target.value.split(':').map(Number);
-                    const nextH = Math.min(23, hh + 1);
-                    eTimeInput.value = `${pad2(nextH)}:${pad2(mm)}`;
-                }
-                this.updateReminderPreviewHint();
+            document.getElementById('eventStartTime')?.addEventListener('change', () => {
+                this.syncEventFormControls('start');
+            });
+            document.getElementById('eventEndDate')?.addEventListener('change', () => {
+                this.syncEventFormControls('end');
+            });
+            document.getElementById('eventEndTime')?.addEventListener('change', () => {
+                this.syncEventFormControls('end');
             });
 
             document.getElementById('eventForm')?.addEventListener('submit', (e) => this.handleEventSubmit(e));
@@ -3250,6 +3497,12 @@
             document.getElementById('toggleNoteDueBtn')?.addEventListener('click', () => {
                 const box = document.getElementById('quickNoteOptions');
                 box.hidden = !box.hidden;
+                if (!box.hidden) {
+                    const dueInput = document.getElementById('quickNoteDue');
+                    if (dueInput) {
+                        dueInput.min = toDateTimeLocalValue(new Date(Date.now() + 60000));
+                    }
+                }
             });
             document.getElementById('quickNoteForm')?.addEventListener('submit', (e) => this.handleAddNote(e));
             document.getElementById('clearCompletedNotesBtn')?.addEventListener('click', () => this.clearCompletedNotes());

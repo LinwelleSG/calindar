@@ -1819,6 +1819,10 @@ button {
     font-weight: 600;
 }
 
+.note-due-pill.overdue {
+    color: var(--danger);
+}
+
 .note-del-btn {
     color: var(--text-muted);
     font-size: 0.82rem;

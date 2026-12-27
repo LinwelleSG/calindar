@@ -235,6 +235,7 @@ class Event(db.Model):
         return {
             'id': self.id,
             'calendar_id': self.calendar_id,
+            'created_by_id': self.created_by_id,
             'calendar_name': cal.name if cal else '',
             'calendar_color': cal.color if cal else '#C86D51',
             'calendar_emoji': cal.emoji if cal else '💑',
@@ -278,6 +279,8 @@ class SharedNote(db.Model):
         return {
             'id': self.id,
             'calendar_id': self.calendar_id,
+            'created_by_id': self.created_by_id,
+            'completed_by_id': self.completed_by_id,
             'calendar_name': cal.name if cal else '',
             'calendar_color': cal.color if cal else '#C86D51',
             'calendar_emoji': cal.emoji if cal else '💑',
