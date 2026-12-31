@@ -119,10 +119,13 @@ def health_check():
     except Exception as exc:
         db_status = f'error: {str(exc)[:100]}'
         code = 500
+    if code == 200:
+        from app.push_service import maybe_sweep_on_request
+        maybe_sweep_on_request(current_app._get_current_object())
     return jsonify({
         'status': 'healthy' if code == 200 else 'degraded',
         'database': db_status,
         'storage': get_storage_mode(current_app),
         'timestamp': datetime.now(timezone.utc).isoformat(),
-        'version': '2.2.0',
+        'version': '2.3.0',
     }), code

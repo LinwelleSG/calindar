@@ -1,6 +1,7 @@
 from datetime import datetime, timedelta
 from flask import current_app, g, jsonify, request
 from app import socketio
+from app.blob_sync import flush_blob_snapshot_now
 from app.models import (
     Calendar,
     Event,
@@ -13,6 +14,7 @@ from app.models import (
     utcnow_naive,
 )
 from app.push_service import (
+    cancel_pending_event_alarm_bursts,
     local_to_utc_naive,
     notify_partners_activity,
     notify_partners_event_added,
@@ -209,6 +211,7 @@ def create_event():
     except (TypeError, ValueError):
         reminder_minutes = 15
 
+    alarm_mode = bool(data.get('alarm_mode', True)) if reminder_minutes >= 0 else False
     tz_offset_minutes = _clamp_tz_offset(data.get('tz_offset_minutes', 0))
 
     chron_err, reminder_minutes = _validate_event_chronology(
@@ -254,6 +257,7 @@ def create_event():
         recurrence=recurrence,
         recurrence_until=recurrence_until,
         reminder_minutes=reminder_minutes,
+        alarm_mode=(alarm_mode if reminder_minutes >= 0 else False),
         tz_offset_minutes=tz_offset_minutes,
     )
     db.session.add(event)
@@ -264,6 +268,7 @@ def create_event():
     app_obj = current_app._get_current_object()
     actor_id = user.id
     actor_name = user.display_name
+    flush_blob_snapshot_now(app_obj, db)
 
     def _push_partner():
         ev_ref = db.session.get(Event, ev_id)
@@ -370,6 +375,11 @@ def update_event(event_id: int):
         except (TypeError, ValueError):
             pass
 
+    if 'alarm_mode' in data:
+        event.alarm_mode = bool(data['alarm_mode'])
+    if event.reminder_minutes < 0:
+        event.alarm_mode = False
+
     if 'tz_offset_minutes' in data:
         event.tz_offset_minutes = _clamp_tz_offset(data['tz_offset_minutes'])
 
@@ -391,7 +401,10 @@ def update_event(event_id: int):
         db.session.rollback()
         return jsonify({'error': chron_err}), 400
     event.reminder_minutes = resolved_rem
+    if event.reminder_minutes < 0:
+        event.alarm_mode = False
 
+    cancel_pending_event_alarm_bursts(event.id)
     event.updated_at = utcnow_naive()
     db.session.commit()
 
@@ -410,6 +423,7 @@ def update_event(event_id: int):
     actor_id = user.id
     actor_name = user.display_name
     app_obj = current_app._get_current_object()
+    flush_blob_snapshot_now(app_obj, db)
 
     def _arm_upd_reminder():
         ev_ref = db.session.get(Event, ev_id)
@@ -467,8 +481,10 @@ def delete_event(event_id: int):
     cal_emoji = cal.emoji if cal and cal.emoji else '🗓️'
     cal_name = cal.name if cal else 'Shared Calendar'
 
+    cancel_pending_event_alarm_bursts(event_id)
     db.session.delete(event)
     db.session.commit()
+    flush_blob_snapshot_now(current_app._get_current_object(), db)
 
     notify_partners_activity(
         calendar_id=cal_id,
@@ -586,6 +602,7 @@ def create_note(calendar_id: int):
     actor_id = user.id
     actor_name = user.display_name
     app_obj = current_app._get_current_object()
+    flush_blob_snapshot_now(app_obj, db)
 
     def _arm_note_rem():
         n_ref = db.session.get(SharedNote, note_id_val)

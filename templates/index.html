@@ -739,6 +739,22 @@
                     </div>
                 </div>
 
+                <div class="alarm-mode-toggle-card" id="eventAlarmModeRow">
+                    <div class="alarm-card-top">
+                        <label class="switch-label alarm-switch-label" for="eventAlarmModeCheck">
+                            <input type="checkbox" id="eventAlarmModeCheck" checked>
+                            <span class="alarm-switch-copy">
+                                <strong><i class="fa-solid fa-stopwatch"></i> Phone Alarm Mode</strong>
+                                <small>Rings loud continuous alarm &amp; repeats lock-screen buzzes until stopped</small>
+                            </span>
+                        </label>
+                        <button type="button" id="eventPreviewAlarmSoundBtn" class="chip-action" title="Preview loud alarm sound &amp; vibration">
+                            <i class="fa-solid fa-volume-high"></i> Test Sound
+                        </button>
+                    </div>
+                    <div id="eventAlarmDeviceNotice" class="alarm-device-notice" hidden></div>
+                </div>
+
                 <div class="field" id="recurrenceUntilField" hidden>
                     <label for="eventRecurrenceUntil">Repeat Until (optional)</label>
                     <input type="date" id="eventRecurrenceUntil">
@@ -846,6 +862,14 @@
                     <button type="button" id="sendTestPushBtn" class="btn btn-subtle btn-block">
                         <i class="fa-regular fa-paper-plane"></i>
                         <span>Send Test Alert</span>
+                    </button>
+                    <button type="button" id="sendTestAlarmBtn" class="btn btn-alarm-outline btn-block">
+                        <i class="fa-solid fa-stopwatch"></i>
+                        <span>Test Ringing Alarm (5s — Lock Phone!)</span>
+                    </button>
+                    <button type="button" id="previewAlarmNowBtn" class="btn btn-subtle btn-block">
+                        <i class="fa-solid fa-volume-high"></i>
+                        <span>Preview Loud Alarm Sound &amp; Buzz Now</span>
                     </button>
                 </div>
             </div>
@@ -1047,6 +1071,10 @@
                                     <input type="checkbox" id="importIncludeNameCheck" checked>
                                     <span>Include selected person's first name in event titles</span>
                                 </label>
+                                <label class="switch-label import-prefix-toggle" for="importAlarmModeCheck">
+                                    <input type="checkbox" id="importAlarmModeCheck" checked>
+                                    <span><strong>Phone Alarm Mode</strong> — repeat lock-screen buzzes &amp; ring until stopped</span>
+                                </label>
                             </div>
 
                             <div class="modal-foot">
@@ -1058,6 +1086,50 @@
                             </div>
                         </div>
                     </div>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <!-- Full-Screen Ringing Phone Alarm Overlay -->
+    <div id="ringingAlarmModal" class="alarm-ringing-backdrop" role="alertdialog" aria-modal="true" aria-labelledby="alarmEventTitle" hidden>
+        <div class="alarm-ringing-card">
+            <div class="alarm-live-pill" id="alarmBurstBadge">
+                <i class="fa-solid fa-stopwatch"></i>
+                <span>CALINDAR ALARM</span>
+            </div>
+
+            <div class="alarm-bell-stage" aria-hidden="true">
+                <span class="alarm-ripple r1"></span>
+                <span class="alarm-ripple r2"></span>
+                <div class="alarm-bell-circle">
+                    <i class="fa-solid fa-bell"></i>
+                </div>
+            </div>
+
+            <div id="alarmClockNow" class="alarm-clock-now">12:00 PM</div>
+            <h2 id="alarmEventTitle" class="alarm-event-title">Upcoming Reminder</h2>
+            <p id="alarmEventMeta" class="alarm-event-meta">Starting soon</p>
+
+            <button type="button" id="alarmTapAudioHint" class="alarm-audio-unlock-pill" hidden>
+                <i class="fa-solid fa-volume-high"></i>
+                <span>Tap here to unmute loud alarm tone</span>
+            </button>
+
+            <div class="alarm-controls-stack">
+                <button type="button" id="stopRingingAlarmBtn" class="btn btn-alarm-stop btn-block">
+                    <i class="fa-solid fa-circle-stop"></i>
+                    <span>Stop Alarm</span>
+                </button>
+                <div class="alarm-snooze-row">
+                    <button type="button" id="snoozeAlarm5Btn" class="btn btn-alarm-snooze">
+                        <i class="fa-solid fa-moon"></i>
+                        <span>Snooze 5 min</span>
+                    </button>
+                    <button type="button" id="snoozeAlarm10Btn" class="btn btn-alarm-snooze">
+                        <i class="fa-solid fa-moon"></i>
+                        <span>Snooze 10 min</span>
+                    </button>
                 </div>
             </div>
         </div>

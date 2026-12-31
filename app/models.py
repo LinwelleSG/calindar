@@ -44,6 +44,10 @@ def ensure_schema_ready(database: SQLAlchemy) -> None:
                     conn.execute(text('ALTER TABLE events ADD COLUMN tz_offset_minutes INTEGER NOT NULL DEFAULT 0'))
                     # Legacy rows used 0 for "No reminder"; migrate them to -1 so 0 means "At time of event"
                     conn.execute(text('UPDATE events SET reminder_minutes = -1 WHERE reminder_minutes = 0'))
+            if 'alarm_mode' not in ev_cols:
+                with database.engine.begin() as conn:
+                    conn.execute(text('ALTER TABLE events ADD COLUMN alarm_mode BOOLEAN NOT NULL DEFAULT 1'))
+                    conn.execute(text('UPDATE events SET alarm_mode = 0 WHERE reminder_minutes < 0'))
 
         if 'shared_notes' in table_names:
             note_cols = {c['name'] for c in inspector.get_columns('shared_notes')}
@@ -228,6 +232,8 @@ class Event(db.Model):
     recurrence_until = db.Column(db.DateTime, nullable=True)
     # -1 = No reminder, 0 = At time of event, >0 = N minutes before start_time
     reminder_minutes = db.Column(db.Integer, nullable=False, default=15)
+    # Persistent Phone Alarm Mode: multi-burst lock-screen push escalation + full-screen ringing alarm modal
+    alarm_mode = db.Column(db.Boolean, nullable=False, default=True)
     # JS Date.getTimezoneOffset() in minutes (UTC = local + tz_offset_minutes; e.g. UTC+8 is -480)
     tz_offset_minutes = db.Column(db.Integer, nullable=False, default=0)
 
@@ -256,6 +262,7 @@ class Event(db.Model):
             'recurrence': self.recurrence or 'none',
             'recurrence_until': self.recurrence_until.strftime('%Y-%m-%dT%H:%M:%S') if self.recurrence_until else None,
             'reminder_minutes': self.reminder_minutes,
+            'alarm_mode': bool(self.alarm_mode) if (self.reminder_minutes is not None and self.reminder_minutes >= 0) else False,
             'tz_offset_minutes': self.tz_offset_minutes or 0,
             'creator': self.creator.to_public_dict() if self.creator else None,
             'created_at': self.created_at.isoformat() + 'Z',
@@ -330,6 +337,40 @@ class ReminderDispatchLog(db.Model):
     id = db.Column(db.Integer, primary_key=True)
     dispatch_key = db.Column(db.String(180), nullable=False, unique=True, index=True)
     dispatched_at = db.Column(db.DateTime, nullable=False, default=utcnow_naive)
+
+
+class AlarmAck(db.Model):
+    """Tracks per-user Stop / Snooze acknowledgment of an active alarm so follow-up push bursts stop immediately."""
+    __tablename__ = 'alarm_acks'
+
+    id = db.Column(db.Integer, primary_key=True)
+    user_id = db.Column(db.Integer, db.ForeignKey('users.id', ondelete='CASCADE'), nullable=False, index=True)
+    alarm_key = db.Column(db.String(180), nullable=False, index=True)
+    action = db.Column(db.String(24), nullable=False, default='stop')
+    created_at = db.Column(db.DateTime, nullable=False, default=utcnow_naive)
+
+    __table_args__ = (
+        db.UniqueConstraint('user_id', 'alarm_key', name='uq_user_alarm_ack'),
+    )
+
+
+class ScheduledAlarmPush(db.Model):
+    """Server-scheduled follow-up alarm bursts, server-backed Snooze wakeups, and delayed phone test alarms."""
+    __tablename__ = 'scheduled_alarm_pushes'
+
+    id = db.Column(db.Integer, primary_key=True)
+    job_key = db.Column(db.String(190), nullable=False, unique=True, index=True)
+    alarm_key = db.Column(db.String(180), nullable=False, index=True)
+    user_id = db.Column(db.Integer, db.ForeignKey('users.id', ondelete='CASCADE'), nullable=True, index=True)
+    calendar_id = db.Column(db.Integer, db.ForeignKey('calendars.id', ondelete='CASCADE'), nullable=True, index=True)
+    event_id = db.Column(db.Integer, db.ForeignKey('events.id', ondelete='CASCADE'), nullable=True, index=True)
+    burst_index = db.Column(db.Integer, nullable=False, default=1)
+    total_bursts = db.Column(db.Integer, nullable=False, default=4)
+    title = db.Column(db.String(220), nullable=False)
+    body = db.Column(db.String(360), nullable=False)
+    fire_at_utc = db.Column(db.DateTime, nullable=False, index=True)
+    dispatched = db.Column(db.Boolean, nullable=False, default=False, index=True)
+    created_at = db.Column(db.DateTime, nullable=False, default=utcnow_naive)
 
 
 class AppSetting(db.Model):

@@ -6,6 +6,7 @@ from flask import Response, current_app, g, jsonify, request
 from sqlalchemy import or_
 
 from app import socketio
+from app.blob_sync import flush_blob_snapshot_now
 from app.models import (
     Calendar,
     Event,
@@ -363,6 +364,7 @@ def commit_imported_person_schedule(doc_id: int):
         desired_reminder = max(-1, int(data.get('reminder_minutes', 30)))
     except (TypeError, ValueError):
         desired_reminder = 30
+    alarm_mode = bool(data.get('alarm_mode', True))
 
     selected_keys_raw = data.get('selected_entry_keys')
     selected_keys_filter: set[str] | None = (
@@ -518,6 +520,7 @@ def commit_imported_person_schedule(doc_id: int):
             recurrence='none',
             recurrence_until=None,
             reminder_minutes=resolved_rem,
+            alarm_mode=(alarm_mode if resolved_rem >= 0 else False),
             tz_offset_minutes=tz_offset_minutes,
         )
         db.session.add(ev)
@@ -570,6 +573,7 @@ def commit_imported_person_schedule(doc_id: int):
     actor_name = user.display_name
     doc_id_val = doc.id
     created_total = len(created_events)
+    flush_blob_snapshot_now(app_obj, db)
 
     parallel_jobs = []
     for eid in ev_ids_to_schedule:

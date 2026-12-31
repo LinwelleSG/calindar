@@ -1352,6 +1352,429 @@ class CalindarTestCase(unittest.TestCase):
             self.assertEqual(created_evs[0]['start_time'], f'{cols[0]["iso_date"]}T07:00:00')
             self.assertEqual(created_evs[1]['title'], 'Erielle · LATE AFTERNOON (L)')
             self.assertEqual(created_evs[1]['start_time'], f'{cols[1]["iso_date"]}T15:00:00')
+            self.assertTrue(created_evs[0]['alarm_mode'])
+
+    def test_phone_alarm_mode_escalation_snooze_stop_and_5s_test(self):
+        """Verify Phone Alarm Mode multi-burst lock-screen escalation, independent partner Stop, server-backed Snooze, and 5s test alarm."""
+        import json as _json
+        from app.models import ScheduledAlarmPush
+        from app.push_service import process_queue_message, sweep_due_and_upcoming_reminders
+
+        delivered = []
+
+        def fake_sender(sub_info, encoded_data, priv_key, claim_email):
+            delivered.append({
+                'endpoint': sub_info['endpoint'],
+                'payload': _json.loads(encoded_data),
+            })
+
+        self.app.config['VAPID_PUBLIC_KEY'] = 'BTestPublicKeyForAlarmMode1234567890'
+        self.app.config['VAPID_PRIVATE_KEY'] = 'TestPrivateKeyForAlarmMode1234567890'
+        self.app.config['WEBPUSH_SENDER'] = fake_sender
+
+        self._register(self.maya, 'maya', 'pass1234', 'Maya Lin')
+        self._register(self.alex, 'alex', 'pass1234', 'Alex Rivera')
+
+        cal = self.maya.post('/api/calendars', json={'name': 'Alarm Sync', 'emoji': '⏰'}).get_json()
+        cal_id = cal['id']
+        self.alex.post('/api/calendars/join', json={'share_code': cal['share_code']})
+
+        self.maya.post('/api/push/subscribe', json={
+            'subscription': {
+                'endpoint': 'https://fcm.googleapis.com/fcm/send/maya-android',
+                'keys': {'p256dh': 'm_p256', 'auth': 'm_auth'},
+            },
+            'device_ua': 'Mozilla/5.0 (Linux; Android 15; Pixel 9 Mobile)',
+        })
+        self.alex.post('/api/push/subscribe', json={
+            'subscription': {
+                'endpoint': 'https://web.push.apple.com/alex-iphone',
+                'keys': {'p256dh': 'a_p256', 'auth': 'a_auth'},
+            },
+            'device_ua': 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_2 like Mac OS X)',
+        })
+        delivered.clear()
+
+        tz_off = -480
+        now_local = (utcnow_naive() - timedelta(minutes=tz_off)).replace(microsecond=0)
+        shift_start = now_local + timedelta(minutes=30)
+        shift_end = shift_start + timedelta(hours=8)
+
+        # 1. Standard non-alarm event (alarm_mode=False) fires ONLY 1 single notification with 0 escalation bursts
+        quiet_ev = self.maya.post('/api/events', json={
+            'calendar_id': cal_id,
+            'title': 'Quiet Note Event',
+            'start_time': shift_start.strftime('%Y-%m-%dT%H:%M:%S'),
+            'end_time': shift_end.strftime('%Y-%m-%dT%H:%M:%S'),
+            'reminder_minutes': 15,
+            'alarm_mode': False,
+            'tz_offset_minutes': tz_off,
+        }).get_json()
+        self.assertFalse(quiet_ev['alarm_mode'])
+        delivered.clear()
+
+        process_queue_message({
+            'kind': 'event',
+            'event_id': quiet_ev['id'],
+            'occ_start': shift_start.strftime('%Y-%m-%dT%H:%M:%S'),
+            'reminder_minutes': 15,
+        }, self.app)
+        self.assertEqual(len(delivered), 2)
+        self.assertFalse(delivered[0]['payload']['alarm_mode'])
+        with self.app.app_context():
+            self.assertEqual(ScheduledAlarmPush.query.filter_by(event_id=quiet_ev['id']).count(), 0)
+        delivered.clear()
+
+        # 2. Urgent Alarm Mode event (alarm_mode=True) fires Burst 1/8 + schedules rapid Bursts 2..8 with unique tags
+        alarm_ev = self.maya.post('/api/events', json={
+            'calendar_id': cal_id,
+            'title': 'Early Morning Shift (E)',
+            'start_time': shift_start.strftime('%Y-%m-%dT%H:%M:%S'),
+            'end_time': shift_end.strftime('%Y-%m-%dT%H:%M:%S'),
+            'reminder_minutes': 30,
+            'alarm_mode': True,
+            'tz_offset_minutes': tz_off,
+        }).get_json()
+        self.assertTrue(alarm_ev['alarm_mode'])
+        # Burst 1/8 already fired immediately because start is +30m and reminder_minutes=30 (trigger is now!)
+        alarm_pushes = [p for p in delivered if p['payload'].get('alarm_mode')]
+        self.assertEqual(len(alarm_pushes), 2)
+        alarm_key = alarm_pushes[0]['payload']['alarm_key']
+        ack_token = alarm_pushes[0]['payload']['ack_token']
+        self.assertTrue(ack_token)
+        self.assertEqual(alarm_pushes[0]['payload']['burst_index'], 1)
+        self.assertEqual(alarm_pushes[0]['payload']['total_bursts'], 8)
+        self.assertTrue(alarm_pushes[0]['payload']['tag'].endswith('-b1'))
+        delivered.clear()
+
+        with self.app.app_context():
+            pending_bursts = (
+                ScheduledAlarmPush.query.filter_by(alarm_key=alarm_key, dispatched=False)
+                .order_by(ScheduledAlarmPush.burst_index.asc())
+                .all()
+            )
+            self.assertEqual([b.burst_index for b in pending_bursts], [2, 3, 4, 5, 6, 7, 8])
+            # Make Burst 2 due right now
+            pending_bursts[0].fire_at_utc = utcnow_naive() - timedelta(seconds=1)
+            db.session.commit()
+
+        # Burst 2/8 rings BOTH Maya and Alex with a unique -b2 tag so locked iOS/Android chime & vibrate again!
+        self.assertEqual(sweep_due_and_upcoming_reminders(self.app), 2)
+        self.assertEqual(len(delivered), 2)
+        self.assertIn('RINGING (2/8)', delivered[0]['payload']['title'])
+        self.assertTrue(delivered[0]['payload']['tag'].endswith('-b2'))
+        delivered.clear()
+
+        # 3. Locked-screen Service Worker WITHOUT session cookies taps "Stop Alarm" using HMAC ack_token + endpoint!
+        cookieless_sw = self.app.test_client()
+        bad_ack = cookieless_sw.post('/api/push/alarm-ack', json={'alarm_key': alarm_key, 'ack_token': 'forged'})
+        self.assertEqual(bad_ack.status_code, 401)
+
+        ack_res = cookieless_sw.post('/api/push/alarm-ack', json={
+            'alarm_key': alarm_key,
+            'ack_token': ack_token,
+            'endpoint': 'https://fcm.googleapis.com/fcm/send/maya-android',
+        })
+        self.assertEqual(ack_res.status_code, 200)
+
+        with self.app.app_context():
+            b3 = ScheduledAlarmPush.query.filter_by(alarm_key=alarm_key, burst_index=3).first()
+            b3.fire_at_utc = utcnow_naive() - timedelta(seconds=1)
+            db.session.commit()
+
+        self.assertEqual(sweep_due_and_upcoming_reminders(self.app), 1)
+        self.assertEqual(len(delivered), 1)
+        self.assertEqual(delivered[0]['endpoint'], 'https://web.push.apple.com/alex-iphone')
+        self.assertIn('RINGING (3/8)', delivered[0]['payload']['title'])
+        delivered.clear()
+
+        # 4. Alex's locked iPhone Service Worker taps "Snooze 5 min" using ack_token + endpoint (no session cookie!)
+        snz_res = cookieless_sw.post('/api/push/alarm-snooze', json={
+            'alarm_key': alarm_key,
+            'ack_token': ack_token,
+            'endpoint': 'https://web.push.apple.com/alex-iphone',
+            'snooze_minutes': 5,
+            'title': 'Early Morning Shift (E)',
+            'body': 'Starts soon',
+            'event_id': alarm_ev['id'],
+        })
+        self.assertEqual(snz_res.status_code, 200)
+        snz_key = snz_res.get_json()['snooze_alarm_key']
+
+        with self.app.app_context():
+            b4 = ScheduledAlarmPush.query.filter_by(alarm_key=alarm_key, burst_index=4).first()
+            b4.fire_at_utc = utcnow_naive() - timedelta(seconds=1)
+            db.session.commit()
+
+        # Original Burst 4/8 sends 0 pushes because Maya stopped and Alex snoozed!
+        self.assertEqual(sweep_due_and_upcoming_reminders(self.app), 0)
+        self.assertEqual(len(delivered), 0)
+
+        # Fast-forward Alex's Snooze Burst 1/3 to now -> Alex's locked iPhone wakes up via Web Push!
+        with self.app.app_context():
+            snz_b1 = ScheduledAlarmPush.query.filter_by(alarm_key=snz_key, burst_index=1).first()
+            self.assertIsNotNone(snz_b1)
+            snz_b1.fire_at_utc = utcnow_naive() - timedelta(seconds=1)
+            db.session.commit()
+
+        self.assertEqual(sweep_due_and_upcoming_reminders(self.app), 1)
+        self.assertEqual(len(delivered), 1)
+        self.assertEqual(delivered[0]['endpoint'], 'https://web.push.apple.com/alex-iphone')
+        self.assertTrue(delivered[0]['payload']['alarm_mode'])
+        delivered.clear()
+
+        # 5. 5-Second Phone Test Ringing Alarm endpoint (/api/push/test-alarm) arms 3 bursts and obeys Stop
+        test_alarm_res = self.maya.post('/api/push/test-alarm', json={'delay_seconds': 5})
+        self.assertEqual(test_alarm_res.status_code, 202)
+        test_key = test_alarm_res.get_json()['alarm_key']
+
+        with self.app.app_context():
+            tb1 = ScheduledAlarmPush.query.filter_by(alarm_key=test_key, burst_index=1).first()
+            self.assertIsNotNone(tb1)
+            tb1.fire_at_utc = utcnow_naive() - timedelta(seconds=1)
+            db.session.commit()
+
+        self.assertEqual(sweep_due_and_upcoming_reminders(self.app), 1)
+        self.assertEqual(delivered[0]['endpoint'], 'https://fcm.googleapis.com/fcm/send/maya-android')
+        self.assertIn('Calindar Phone Alarm Test', delivered[0]['payload']['title'])
+        delivered.clear()
+
+        # Stopping the test alarm immediately marks remaining test bursts dispatched
+        self.maya.post('/api/push/alarm-ack', json={'alarm_key': test_key})
+        with self.app.app_context():
+            remaining_test = ScheduledAlarmPush.query.filter_by(alarm_key=test_key, dispatched=False).count()
+            self.assertEqual(remaining_test, 0)
+
+    def test_legacy_existing_prod_sqlite_events_migrate_to_alarm_mode(self):
+        """Verify pre-existing production SQLite events (in Vercel Blob without alarm_mode) auto-upgrade to Alarm Mode and fire 8-burst alarms."""
+        import json as _json
+        import os
+        import shutil
+        import sqlite3
+        import tempfile
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from flask import Flask
+        from sqlalchemy.pool import NullPool
+        import app.blob_sync as bs_mod
+        from config import BASE_DIR
+        from app.models import Event, ScheduledAlarmPush, db as models_db
+        from app.push_service import process_queue_message, sweep_due_and_upcoming_reminders
+
+        tmpdir = tempfile.mkdtemp()
+        try:
+            legacy_src = os.path.join(tmpdir, 'legacy_prod_blob.sqlite3')
+            container_db = os.path.join(tmpdir, 'vercel_tmp_calindar.db').replace('\\', '/')
+
+            # 1. Build a real pre-upgrade production SQLite database WITHOUT `alarm_mode`,
+            #    `alarm_acks`, or `scheduled_alarm_pushes` (matching live commit 679385c).
+            conn = sqlite3.connect(legacy_src)
+            conn.executescript(
+                """
+                CREATE TABLE users (
+                    id INTEGER PRIMARY KEY,
+                    username VARCHAR(40) NOT NULL UNIQUE,
+                    display_name VARCHAR(60) NOT NULL,
+                    password_hash VARCHAR(255) NOT NULL,
+                    avatar_color VARCHAR(20) NOT NULL,
+                    created_at DATETIME NOT NULL,
+                    last_active DATETIME NOT NULL
+                );
+                CREATE TABLE calendars (
+                    id INTEGER PRIMARY KEY,
+                    name VARCHAR(100) NOT NULL,
+                    description VARCHAR(250) NOT NULL,
+                    color VARCHAR(20) NOT NULL,
+                    emoji VARCHAR(16) NOT NULL,
+                    share_code VARCHAR(12) NOT NULL UNIQUE,
+                    created_at DATETIME NOT NULL
+                );
+                CREATE TABLE user_calendars (
+                    id INTEGER PRIMARY KEY,
+                    user_id INTEGER NOT NULL,
+                    calendar_id INTEGER NOT NULL,
+                    is_owner BOOLEAN NOT NULL,
+                    joined_at DATETIME NOT NULL
+                );
+                CREATE TABLE push_subscriptions (
+                    id INTEGER PRIMARY KEY,
+                    user_id INTEGER NOT NULL,
+                    endpoint TEXT NOT NULL UNIQUE,
+                    p256dh VARCHAR(255) NOT NULL,
+                    auth VARCHAR(255) NOT NULL,
+                    user_agent VARCHAR(255) NOT NULL,
+                    created_at DATETIME NOT NULL
+                );
+                CREATE TABLE events (
+                    id INTEGER PRIMARY KEY,
+                    calendar_id INTEGER NOT NULL,
+                    created_by_id INTEGER,
+                    title VARCHAR(200) NOT NULL,
+                    description TEXT NOT NULL,
+                    location VARCHAR(200) NOT NULL,
+                    category VARCHAR(30) NOT NULL,
+                    start_time DATETIME NOT NULL,
+                    end_time DATETIME NOT NULL,
+                    all_day BOOLEAN NOT NULL,
+                    recurrence VARCHAR(20) NOT NULL,
+                    recurrence_until DATETIME,
+                    reminder_minutes INTEGER NOT NULL,
+                    tz_offset_minutes INTEGER NOT NULL DEFAULT 0,
+                    created_at DATETIME NOT NULL,
+                    updated_at DATETIME NOT NULL
+                );
+                """
+            )
+            now_utc = utcnow_naive().replace(microsecond=0)
+            tz_off = -480  # UTC+8
+            shift1_local = (now_utc - timedelta(minutes=tz_off)) + timedelta(minutes=30)
+            shift1_end = shift1_local + timedelta(hours=8)
+            shift2_local = (now_utc - timedelta(minutes=tz_off)) + timedelta(days=5)
+            shift2_end = shift2_local + timedelta(hours=8)
+            quiet_local = (now_utc - timedelta(minutes=tz_off)) + timedelta(days=2)
+            now_str = now_utc.strftime('%Y-%m-%d %H:%M:%S')
+
+            conn.execute(
+                "INSERT INTO users VALUES (1, 'erielle', 'Erielle', 'hash', '#C86D51', ?, ?)",
+                (now_str, now_str),
+            )
+            conn.execute(
+                "INSERT INTO calendars VALUES (1, 'HAPPYNINGS', '', '#4E7A65', '🌿', 'ABCD1234', ?)",
+                (now_str,),
+            )
+            conn.execute(
+                "INSERT INTO user_calendars VALUES (1, 1, 1, 1, ?)",
+                (now_str,),
+            )
+            conn.execute(
+                "INSERT INTO push_subscriptions VALUES (1, 1, 'https://web.push.apple.com/erielle-iphone', "
+                "'p_key', 'a_key', 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_2 like Mac OS X)', ?)",
+                (now_str,),
+            )
+            # Event 10: Pre-existing shift starting in 30m with 30m reminder (due right now via pre-existing queue msg!)
+            conn.execute(
+                "INSERT INTO events VALUES (10, 1, 1, 'Erielle · LATE AFTERNOON (L)', '', 'Medicine Ward', "
+                "'schedule', ?, ?, 0, 'none', NULL, 30, ?, ?, ?)",
+                (
+                    shift1_local.strftime('%Y-%m-%d %H:%M:%S'),
+                    shift1_end.strftime('%Y-%m-%d %H:%M:%S'),
+                    tz_off,
+                    now_str,
+                    now_str,
+                ),
+            )
+            # Event 11: Pre-existing shift 5 days out (originally imported >7d ahead, now inside 7d Vercel Queue window!)
+            conn.execute(
+                "INSERT INTO events VALUES (11, 1, 1, 'Erielle · EARLY MORNING (E)', '', 'Medicine Ward', "
+                "'schedule', ?, ?, 0, 'none', NULL, 120, ?, ?, ?)",
+                (
+                    shift2_local.strftime('%Y-%m-%d %H:%M:%S'),
+                    shift2_end.strftime('%Y-%m-%d %H:%M:%S'),
+                    tz_off,
+                    now_str,
+                    now_str,
+                ),
+            )
+            # Event 12: Pre-existing "No reminder" (-1) event -> must migrate cleanly with alarm_mode=False
+            conn.execute(
+                "INSERT INTO events VALUES (12, 1, 1, 'Rest Day Note', '', '', "
+                "'together', ?, ?, 1, 'none', NULL, -1, ?, ?, ?)",
+                (
+                    quiet_local.strftime('%Y-%m-%d 00:00:00'),
+                    quiet_local.strftime('%Y-%m-%d 23:59:59'),
+                    tz_off,
+                    now_str,
+                    now_str,
+                ),
+            )
+            conn.commit()
+            conn.close()
+
+            with open(legacy_src, 'rb') as fp:
+                legacy_bytes = fp.read()
+
+            class FakeProdBlob:
+                def __init__(self, initial_bytes: bytes):
+                    self.files = {'db/state-001798345000000-abc123.sqlite3': initial_bytes}
+
+                def query_blobs(self, *, prefix=''):
+                    return [SimpleNamespace(pathname=k, size=len(v)) for k, v in sorted(self.files.items()) if k.startswith(prefix)]
+
+                def get_blob(self, pathname, *, access='private'):
+                    return SimpleNamespace(body=self.files[pathname])
+
+                def put_blob(self, pathname, body, **kwargs):
+                    self.files[pathname] = bytes(body)
+                    return SimpleNamespace(pathname=pathname)
+
+                def delete_blob(self, url_or_pathname):
+                    keys = [url_or_pathname] if isinstance(url_or_pathname, str) else list(url_or_pathname)
+                    for k in keys:
+                        self.files.pop(k, None)
+
+            fake_blob = FakeProdBlob(legacy_bytes)
+            delivered = []
+
+            prod_app = Flask(
+                'app',
+                static_folder=os.path.join(BASE_DIR, 'static'),
+                template_folder=os.path.join(BASE_DIR, 'templates'),
+            )
+            prod_app.config.update(
+                TESTING=True,
+                SECRET_KEY='prod-vercel-secret',
+                SQLALCHEMY_DATABASE_URI=f'sqlite:///{container_db}',
+                SQLALCHEMY_TRACK_MODIFICATIONS=False,
+                SQLALCHEMY_ENGINE_OPTIONS={'poolclass': NullPool},
+                FORCE_BLOB_SYNC_FOR_TEST=True,
+                BLOB_ADAPTER=fake_blob,
+                VAPID_PUBLIC_KEY='BLegacyPub123',
+                VAPID_PRIVATE_KEY='LegacyPriv123',
+                WEBPUSH_SENDER=lambda sub, data, pk, em: delivered.append(_json.loads(data)),
+            )
+            models_db.init_app(prod_app)
+            bs_mod.register_blob_sync(prod_app, models_db)
+
+            # 2. Simulate Vercel Queue delivering a pre-existing reminder message (queued BEFORE deploy!)
+            sent = process_queue_message({
+                'kind': 'event',
+                'event_id': 10,
+                'occ_start': shift1_local.strftime('%Y-%m-%dT%H:%M:%S'),
+                'reminder_minutes': 30,
+            }, prod_app)
+            self.assertEqual(sent, 1)
+            self.assertEqual(len(delivered), 1)
+            self.assertTrue(delivered[0]['alarm_mode'])
+            self.assertEqual(delivered[0]['total_bursts'], 8)
+            self.assertTrue(delivered[0]['tag'].endswith('-b1'))
+            self.assertTrue(len(delivered[0]['ack_token']) >= 16)
+
+            with prod_app.app_context():
+                ev10 = models_db.session.get(Event, 10)
+                ev11 = models_db.session.get(Event, 11)
+                ev12 = models_db.session.get(Event, 12)
+                self.assertTrue(ev10.alarm_mode)
+                self.assertTrue(ev11.alarm_mode)
+                self.assertFalse(ev12.alarm_mode)
+                self.assertFalse(ev12.to_dict()['alarm_mode'])
+                # 7 follow-up bursts (-b2..-b8) armed for pre-existing Event 10!
+                self.assertEqual(
+                    ScheduledAlarmPush.query.filter_by(event_id=10, dispatched=False).count(),
+                    7,
+                )
+
+                # 3. Verify 7-day rolling sweep arms pre-existing Event 11 (5 days out) with matching -r{rev} key
+                enqueued_calls = []
+                with patch('app.push_service._enqueue_vercel_reminder', side_effect=lambda **kw: enqueued_calls.append(kw) or True):
+                    sweep_due_and_upcoming_reminders(prod_app, enqueue_upcoming_on_vercel=True)
+                self.assertEqual(len(enqueued_calls), 1)
+                self.assertEqual(enqueued_calls[0]['payload']['event_id'], 11)
+                self.assertIn('-r', enqueued_calls[0]['idempotency_key'])
+
+                models_db.session.remove()
+                models_db.engine.dispose()
+        finally:
+            shutil.rmtree(tmpdir, ignore_errors=True)
 
 
 if __name__ == '__main__':

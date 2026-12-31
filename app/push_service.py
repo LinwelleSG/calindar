@@ -14,6 +14,8 @@ Multi-layer delivery architecture:
 import calendar as pycalendar
 import concurrent.futures
 from datetime import datetime, timedelta
+import hashlib
+import hmac
 import json
 import logging
 import os
@@ -25,10 +27,12 @@ from flask import Flask, current_app
 from pywebpush import WebPushException, webpush
 from config import IS_VERCEL
 from app.models import (
+    AlarmAck,
     Calendar,
     Event,
     PushSubscription,
     ReminderDispatchLog,
+    ScheduledAlarmPush,
     SharedNote,
     UserCalendar,
     db,
@@ -42,9 +46,14 @@ MAX_QUEUE_DELAY_SECONDS = 7 * 86400 - 60  # ~7 days max Vercel Queue delay
 DEFAULT_QUEUE_REGION = 'iad1'
 _VALID_REGION_RE = re.compile(r'^[a-z]{2,5}[0-9]{1,2}$')
 
+# Rapid lock-screen alarm escalation offsets (in seconds) after T+0 burst:
+# Fires every 12s for the first minute, then at +90s and +120s (8 distinct chimes/vibrations!)
+ALARM_ESCALATION_OFFSETS_SECONDS = (12, 24, 36, 48, 60, 90, 120)
+
 _local_worker_started = False
 _local_worker_lock = threading.Lock()
-_last_request_sweep_mono = 0.0
+_last_request_sweep_mono: float | None = None
+_last_vercel_enqueue_mono: float | None = None
 _request_sweep_lock = threading.Lock()
 _active_fluid_timers: dict[str, threading.Timer] = {}
 _fluid_timers_lock = threading.Lock()
@@ -84,8 +93,28 @@ def make_note_dispatch_key(note_id: int, due_local: datetime) -> str:
     return f'note-{note_id}-{stamp}'
 
 
-def format_notification_tag(dispatch_key: str) -> str:
+def format_notification_tag(dispatch_key: str, burst_index: int | None = None) -> str:
+    # CRITICAL for iOS & Android lock screens: each alarm burst MUST carry a distinct tag
+    # (`-b1`, `-b2`, ...) so iOS WebKit & Android play a loud chime + vibration on EVERY burst
+    # instead of silently updating an existing banner in place!
+    if burst_index is not None and burst_index >= 1:
+        return f'calindar-{dispatch_key}-b{burst_index}'
     return f'calindar-{dispatch_key}'
+
+
+def make_alarm_ack_token(alarm_key: str, app: Flask | None = None) -> str:
+    """Create an HMAC-SHA256 token so locked-screen Service Workers can Stop/Snooze without session cookie 401s."""
+    target_app = app or current_app._get_current_object()
+    secret = (target_app.config.get('SECRET_KEY') or 'calindar-fallback-secret').encode('utf-8')
+    msg = f'alarm-ack:{alarm_key}'.encode('utf-8')
+    return hmac.new(secret, msg, hashlib.sha256).hexdigest()[:32]
+
+
+def verify_alarm_ack_token(alarm_key: str, token: str, app: Flask | None = None) -> bool:
+    if not alarm_key or not token:
+        return False
+    expected = make_alarm_ack_token(alarm_key, app=app)
+    return hmac.compare_digest(expected, str(token).strip())
 
 
 def next_event_occurrence(
@@ -142,7 +171,15 @@ def _format_local_clock(dt: datetime) -> str:
     return f'{hour12}:{dt.minute:02d} {ampm}'
 
 
-def build_event_push_payload(event: Event, occ_start_local: datetime, now_utc: datetime | None = None) -> dict:
+def build_event_push_payload(
+    event: Event,
+    occ_start_local: datetime,
+    now_utc: datetime | None = None,
+    *,
+    burst_index: int = 1,
+    total_bursts: int = 4,
+    alarm_key_override: str | None = None,
+) -> dict:
     ref_utc = now_utc or utcnow_naive()
     occ_utc = local_to_utc_naive(occ_start_local, event.tz_offset_minutes or 0)
     mins_left = round((occ_utc - ref_utc).total_seconds() / 60.0)
@@ -169,13 +206,31 @@ def build_event_push_payload(event: Event, occ_start_local: datetime, now_utc: d
         parts.append(f'📍 {event.location}')
 
     dispatch_key = make_event_dispatch_key(event.id, occ_start_local, event.reminder_minutes)
+    alarm_key = alarm_key_override or dispatch_key
+    is_alarm = bool(getattr(event, 'alarm_mode', True)) and (event.reminder_minutes is not None and event.reminder_minutes >= 0)
+
+    if is_alarm:
+        if burst_index > 1:
+            title = f'⏰ RINGING ({burst_index}/{total_bursts}) · {event.title}'
+        else:
+            title = f'⏰ {event.title}'
+    else:
+        title = f'🔔 {event.title}'
+
     return {
-        'title': f'🔔 {event.title}',
+        'title': title,
         'body': ' · '.join(parts),
-        'tag': format_notification_tag(dispatch_key),
-        'url': '/',
+        'tag': format_notification_tag(alarm_key, burst_index if is_alarm else None),
+        'url': '/?alarm_ring=1' if is_alarm else '/',
         'event_id': event.id,
+        'event_title': event.title,
         'dispatch_key': dispatch_key,
+        'alarm_key': alarm_key,
+        'ack_token': make_alarm_ack_token(alarm_key) if is_alarm else '',
+        'alarm_mode': is_alarm,
+        'burst_index': burst_index if is_alarm else 1,
+        'total_bursts': total_bursts if is_alarm else 1,
+        'kind': 'alarm_reminder' if is_alarm else 'event_reminder',
     }
 
 
@@ -388,6 +443,194 @@ def _record_dispatched(dispatch_key: str) -> bool:
         return False
 
 
+def acknowledge_alarm_for_user(user_id: int, alarm_key: str, action: str = 'stop') -> None:
+    """Record a user's Stop or Snooze acknowledgment and cancel any pending user-specific bursts."""
+    clean_key = (alarm_key or '').strip()[:180]
+    if not clean_key:
+        return
+    existing = AlarmAck.query.filter_by(user_id=user_id, alarm_key=clean_key).first()
+    if existing:
+        existing.action = action[:24]
+        existing.created_at = utcnow_naive()
+    else:
+        db.session.add(AlarmAck(user_id=user_id, alarm_key=clean_key, action=action[:24]))
+
+    # Mark any pending single-user ScheduledAlarmPush jobs for this (user_id, alarm_key) as dispatched
+    ScheduledAlarmPush.query.filter_by(
+        user_id=user_id,
+        alarm_key=clean_key,
+        dispatched=False,
+    ).update({'dispatched': True}, synchronize_session=False)
+    db.session.commit()
+
+
+def cancel_pending_event_alarm_bursts(event_id: int) -> None:
+    """Cancel undispatched follow-up alarm bursts when an event is rescheduled, muted, or deleted."""
+    ScheduledAlarmPush.query.filter_by(
+        event_id=event_id,
+        dispatched=False,
+    ).update({'dispatched': True}, synchronize_session=False)
+
+
+def _acked_user_ids_for_alarm(alarm_key: str) -> set[int]:
+    if not alarm_key:
+        return set()
+    rows = AlarmAck.query.filter_by(alarm_key=alarm_key).all()
+    return {r.user_id for r in rows}
+
+
+def schedule_alarm_push_sequence(
+    *,
+    alarm_key: str,
+    offsets_seconds: tuple[int, ...] | list[int],
+    base_title: str,
+    body: str,
+    user_id: int | None = None,
+    calendar_id: int | None = None,
+    event_id: int | None = None,
+    start_burst_index: int = 1,
+    total_bursts: int | None = None,
+    app: Flask | None = None,
+) -> list[ScheduledAlarmPush]:
+    """
+    Persist and schedule one or more delayed alarm push bursts (for event escalation, Snooze, or 5s phone test).
+    Works seamlessly on both localhost (via 1-second worker sweep) and Vercel (via Queue + Fluid timer).
+    """
+    target_app = app or current_app._get_current_object()
+    now_utc = utcnow_naive()
+    computed_total = total_bursts or (start_burst_index + len(offsets_seconds) - 1)
+    created_jobs: list[ScheduledAlarmPush] = []
+
+    clean_base = re.sub(r'^⏰\s*(RINGING\s*\(\d+/\d+\)\s*·\s*)?', '', (base_title or 'Calindar Alarm')).strip()
+
+    for idx, off_sec in enumerate(offsets_seconds):
+        b_num = start_burst_index + idx
+        delay_s = max(1, int(off_sec))
+        fire_utc = now_utc + timedelta(seconds=delay_s)
+        j_key = f'{alarm_key}-b{b_num}'
+        if ScheduledAlarmPush.query.filter_by(job_key=j_key).first() is not None:
+            continue
+
+        burst_title = (
+            f'⏰ {clean_base}'
+            if b_num == 1
+            else f'⏰ RINGING ({b_num}/{computed_total}) · {clean_base}'
+        )
+        job = ScheduledAlarmPush(
+            job_key=j_key,
+            alarm_key=alarm_key[:180],
+            user_id=user_id,
+            calendar_id=calendar_id,
+            event_id=event_id,
+            burst_index=b_num,
+            total_bursts=computed_total,
+            title=burst_title[:220],
+            body=(body or 'Tap to open or stop alarm')[:360],
+            fire_at_utc=fire_utc,
+            dispatched=False,
+        )
+        db.session.add(job)
+        created_jobs.append((job, delay_s))
+
+    if not created_jobs:
+        return []
+
+    db.session.commit()
+    from app.blob_sync import flush_blob_snapshot_now, mark_blob_snapshot_dirty
+    from flask import has_request_context
+    mark_blob_snapshot_dirty()
+
+    job_snapshots = [
+        (
+            {
+                'kind': 'alarm_job',
+                'job_id': job.id,
+                'job_key': job.job_key,
+                'alarm_key': job.alarm_key,
+                'user_id': job.user_id,
+                'calendar_id': job.calendar_id,
+                'event_id': job.event_id,
+                'burst_index': job.burst_index,
+                'total_bursts': job.total_bursts,
+                'title': job.title,
+                'body': job.body,
+            },
+            delay_s,
+            job.job_key,
+        )
+        for job, delay_s in created_jobs
+    ]
+    job_objects = [j for j, _ in created_jobs]
+
+    if IS_VERCEL and not target_app.testing:
+        if has_request_context():
+            flush_blob_snapshot_now(target_app, db)
+        for q_payload, delay_s, j_key in job_snapshots:
+            _arm_fluid_inprocess_timer(q_payload, delay_s, j_key, target_app)
+            if delay_s <= MAX_QUEUE_DELAY_SECONDS:
+                _enqueue_vercel_reminder(
+                    payload=q_payload,
+                    delay_seconds=delay_s,
+                    idempotency_key=j_key,
+                )
+
+    return job_objects
+
+
+def dispatch_scheduled_alarm_job(job: ScheduledAlarmPush, app: Flask | None = None) -> int:
+    """Execute a single due `ScheduledAlarmPush` burst if the target user(s) have not stopped/snoozed it."""
+    if job.dispatched:
+        return 0
+
+    # If tied to an event, verify the event still exists and still has alarm_mode + reminders active
+    ev_title = ''
+    if job.event_id is not None:
+        ev = db.session.get(Event, job.event_id)
+        if not ev or not ev.alarm_mode or ev.reminder_minutes is None or ev.reminder_minutes < 0:
+            job.dispatched = True
+            db.session.commit()
+            return 0
+        ev_title = ev.title
+
+    acked_users = _acked_user_ids_for_alarm(job.alarm_key)
+
+    if job.user_id is not None:
+        if job.user_id in acked_users:
+            job.dispatched = True
+            db.session.commit()
+            return 0
+        subs = PushSubscription.query.filter_by(user_id=job.user_id).all()
+    elif job.calendar_id is not None:
+        all_subs = get_calendar_member_subscriptions(job.calendar_id)
+        subs = [s for s in all_subs if s.user_id not in acked_users]
+    else:
+        subs = []
+
+    job.dispatched = True
+    db.session.commit()
+
+    if not subs:
+        return 0
+
+    clean_event_title = ev_title or re.sub(r'^⏰\s*(RINGING\s*\(\d+/\d+\)\s*·\s*)?', '', job.title).strip()
+    payload = {
+        'title': job.title,
+        'body': job.body,
+        'tag': format_notification_tag(job.alarm_key, job.burst_index),
+        'url': '/?alarm_ring=1',
+        'event_id': job.event_id,
+        'event_title': clean_event_title,
+        'dispatch_key': job.alarm_key,
+        'alarm_key': job.alarm_key,
+        'ack_token': make_alarm_ack_token(job.alarm_key, app=app),
+        'alarm_mode': True,
+        'burst_index': job.burst_index,
+        'total_bursts': job.total_bursts,
+        'kind': 'alarm_reminder',
+    }
+    return send_web_push_to_subscriptions(subs, payload, app=app)
+
+
 def dispatch_event_reminder_if_due(
     event: Event,
     occ_start_local: datetime,
@@ -408,11 +651,40 @@ def dispatch_event_reminder_if_due(
         return 0
 
     dispatch_key = make_event_dispatch_key(event.id, occ_start_local, event.reminder_minutes)
+    acked_users = _acked_user_ids_for_alarm(dispatch_key)
+    subs = [s for s in subs if s.user_id not in acked_users]
+    if not subs:
+        _record_dispatched(dispatch_key)
+        return 0
     if not _record_dispatched(dispatch_key):
         return 0
+    from app.blob_sync import mark_blob_snapshot_dirty
+    mark_blob_snapshot_dirty()
 
-    payload = build_event_push_payload(event, occ_start_local)
-    return send_web_push_to_subscriptions(subs, payload, app=app)
+    total_bursts = 1 + len(ALARM_ESCALATION_OFFSETS_SECONDS) if getattr(event, 'alarm_mode', True) else 1
+    payload = build_event_push_payload(
+        event,
+        occ_start_local,
+        burst_index=1,
+        total_bursts=total_bursts,
+    )
+    delivered = send_web_push_to_subscriptions(subs, payload, app=app)
+
+    # Arm follow-up lock-screen alarm escalation bursts (+1m, +2m, +4m) until user taps Stop or Snooze!
+    if delivered > 0 and getattr(event, 'alarm_mode', True):
+        schedule_alarm_push_sequence(
+            alarm_key=dispatch_key,
+            offsets_seconds=ALARM_ESCALATION_OFFSETS_SECONDS,
+            base_title=event.title,
+            body=payload['body'],
+            calendar_id=event.calendar_id,
+            event_id=event.id,
+            start_burst_index=2,
+            total_bursts=total_bursts,
+            app=app,
+        )
+
+    return delivered
 
 
 def dispatch_note_reminder_if_due(note: SharedNote, expected_due_local: datetime | None = None, app: Flask | None = None) -> int:
@@ -574,9 +846,10 @@ def sweep_due_and_upcoming_reminders(app: Flask, enqueue_upcoming_on_vercel: boo
             dispatched_total += dispatch_event_reminder_if_due(ev, occ_local, ev.reminder_minutes, app=app)
         elif enqueue_upcoming_on_vercel:
             delay_s = int((trig_utc - now_utc).total_seconds())
-            if 0 < delay_s <= 48 * 3600:
+            if 0 < delay_s <= MAX_QUEUE_DELAY_SECONDS:
                 dkey = make_event_dispatch_key(ev.id, occ_local, ev.reminder_minutes)
                 if not _already_dispatched(dkey):
+                    rev_stamp = int(ev.updated_at.timestamp()) if ev.updated_at else 0
                     _enqueue_vercel_reminder(
                         payload={
                             'kind': 'event',
@@ -586,7 +859,7 @@ def sweep_due_and_upcoming_reminders(app: Flask, enqueue_upcoming_on_vercel: boo
                             'dispatch_key': dkey,
                         },
                         delay_seconds=delay_s,
-                        idempotency_key=dkey,
+                        idempotency_key=f'{dkey}-r{rev_stamp}',
                     )
 
     notes = SharedNote.query.filter(SharedNote.completed.is_(False), SharedNote.due_at.isnot(None)).all()
@@ -596,7 +869,7 @@ def sweep_due_and_upcoming_reminders(app: Flask, enqueue_upcoming_on_vercel: boo
             dispatched_total += dispatch_note_reminder_if_due(note, note.due_at, app=app)
         elif enqueue_upcoming_on_vercel:
             delay_s = int((due_utc - now_utc).total_seconds())
-            if 0 < delay_s <= 48 * 3600:
+            if 0 < delay_s <= MAX_QUEUE_DELAY_SECONDS:
                 dkey = make_note_dispatch_key(note.id, note.due_at)
                 if not _already_dispatched(dkey):
                     _enqueue_vercel_reminder(
@@ -610,21 +883,46 @@ def sweep_due_and_upcoming_reminders(app: Flask, enqueue_upcoming_on_vercel: boo
                         idempotency_key=dkey,
                     )
 
+    # Dispatch any due follow-up Alarm Mode bursts, Snooze wakeups, or 5-second phone test alarms
+    due_alarm_jobs = (
+        ScheduledAlarmPush.query.filter(
+            ScheduledAlarmPush.dispatched.is_(False),
+            ScheduledAlarmPush.fire_at_utc <= now_utc,
+        )
+        .order_by(ScheduledAlarmPush.fire_at_utc.asc())
+        .limit(50)
+        .all()
+    )
+    for job in due_alarm_jobs:
+        if now_utc <= job.fire_at_utc + timedelta(minutes=15):
+            dispatched_total += dispatch_scheduled_alarm_job(job, app=app)
+        else:
+            job.dispatched = True
+            db.session.commit()
+
     return dispatched_total
 
 
 def maybe_sweep_on_request(app: Flask) -> int:
-    """Throttled (<1x per 8s per container) due-reminder check on workspace requests."""
-    global _last_request_sweep_mono
+    """
+    Throttled (<1x per 8s per container) due-reminder check on workspace requests,
+    plus periodic idempotent Vercel Queue re-arming (1x per 10 min per container)
+    so pre-existing production events (including shifts imported >7 days ahead) are always armed!
+    """
+    global _last_request_sweep_mono, _last_vercel_enqueue_mono
     if app.testing:
         return 0
     now_m = time.monotonic()
+    should_enqueue = False
     with _request_sweep_lock:
-        if now_m - _last_request_sweep_mono < 8.0:
+        if _last_request_sweep_mono is not None and (now_m - _last_request_sweep_mono < 8.0):
             return 0
         _last_request_sweep_mono = now_m
+        if IS_VERCEL and (_last_vercel_enqueue_mono is None or (now_m - _last_vercel_enqueue_mono >= 600.0)):
+            _last_vercel_enqueue_mono = now_m
+            should_enqueue = True
     try:
-        sent = sweep_due_and_upcoming_reminders(app, enqueue_upcoming_on_vercel=False)
+        sent = sweep_due_and_upcoming_reminders(app, enqueue_upcoming_on_vercel=should_enqueue)
         if sent > 0:
             from app.blob_sync import is_blob_sync_active, push_latest_snapshot
             if is_blob_sync_active(app):
@@ -681,6 +979,35 @@ def process_queue_message(payload: dict, app: Flask) -> int:
             if note:
                 due_local = datetime.fromisoformat(payload['due_at'])
                 sent = dispatch_note_reminder_if_due(note, expected_due_local=due_local, app=app)
+        elif kind == 'alarm_job':
+            job = None
+            if payload.get('job_id') is not None:
+                job = db.session.get(ScheduledAlarmPush, int(payload['job_id']))
+            if job is None and payload.get('job_key'):
+                job = ScheduledAlarmPush.query.filter_by(job_key=str(payload['job_key'])).first()
+            if job is None and payload.get('alarm_key') and payload.get('job_key'):
+                # Cross-container cold-start resilience: reconstruct transient job if Blob snapshot was in flight
+                job = ScheduledAlarmPush(
+                    job_key=str(payload['job_key'])[:190],
+                    alarm_key=str(payload['alarm_key'])[:180],
+                    user_id=payload.get('user_id'),
+                    calendar_id=payload.get('calendar_id'),
+                    event_id=payload.get('event_id'),
+                    burst_index=int(payload.get('burst_index') or 2),
+                    total_bursts=int(payload.get('total_bursts') or 8),
+                    title=str(payload.get('title') or '⏰ Calindar Alarm')[:220],
+                    body=str(payload.get('body') or 'Tap to open or stop alarm')[:360],
+                    fire_at_utc=utcnow_naive(),
+                    dispatched=False,
+                )
+                db.session.add(job)
+                db.session.commit()
+            if job and not job.dispatched:
+                if _record_dispatched(f'ajob-{job.job_key}'):
+                    sent = dispatch_scheduled_alarm_job(job, app=app)
+                else:
+                    job.dispatched = True
+                    db.session.commit()
         else:
             sent = sweep_due_and_upcoming_reminders(app, enqueue_upcoming_on_vercel=IS_VERCEL)
 
@@ -702,7 +1029,7 @@ def start_local_reminder_worker(app: Flask) -> None:
 
     def _loop():
         while True:
-            time.sleep(3)
+            time.sleep(1.0)
             try:
                 with app.app_context():
                     sweep_due_and_upcoming_reminders(app, enqueue_upcoming_on_vercel=False)

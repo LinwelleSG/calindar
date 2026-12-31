@@ -1,5 +1,7 @@
-const SHELL_CACHE = 'calindar-shell-v15';
-const RUNTIME_CACHE = 'calindar-runtime-v15';
+const SHELL_CACHE = 'calindar-shell-v18';
+const RUNTIME_CACHE = 'calindar-runtime-v18';
+const ALARM_STATE_CACHE = 'calindar-alarm-state-v1';
+const ACTIVE_ALARM_URL = '/calindar-active-alarm.json';
 
 const PRECACHE_URLS = [
     '/',
@@ -18,6 +20,57 @@ const ALLOWED_CDN_HOSTS = new Set([
     'fonts.gstatic.com',
 ]);
 
+async function saveActiveAlarmSnapshot(alarmPayload) {
+    try {
+        const cache = await caches.open(ALARM_STATE_CACHE);
+        const body = JSON.stringify({
+            active: true,
+            saved_at: Date.now(),
+            ...alarmPayload,
+        });
+        await cache.put(
+            ACTIVE_ALARM_URL,
+            new Response(body, {
+                status: 200,
+                headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' },
+            })
+        );
+    } catch {
+        // ignore storage errors
+    }
+}
+
+async function clearActiveAlarmSnapshot() {
+    try {
+        const cache = await caches.open(ALARM_STATE_CACHE);
+        await cache.delete(ACTIVE_ALARM_URL);
+    } catch {
+        // ignore
+    }
+}
+
+async function closeMatchingNotifications(tagOrAlarmKey) {
+    try {
+        if (!self.registration.getNotifications) return;
+        const list = await self.registration.getNotifications();
+        for (const n of list) {
+            const d = n.data || {};
+            if (
+                !tagOrAlarmKey ||
+                n.tag === tagOrAlarmKey ||
+                n.tag === `calindar-${tagOrAlarmKey}` ||
+                n.tag.startsWith(`calindar-${tagOrAlarmKey}-b`) ||
+                d.alarm_key === tagOrAlarmKey ||
+                d.dispatch_key === tagOrAlarmKey
+            ) {
+                n.close();
+            }
+        }
+    } catch {
+        // ignore
+    }
+}
+
 self.addEventListener('install', (event) => {
     event.waitUntil(
         caches.open(SHELL_CACHE)
@@ -27,7 +80,7 @@ self.addEventListener('install', (event) => {
 });
 
 self.addEventListener('activate', (event) => {
-    const keep = new Set([SHELL_CACHE, RUNTIME_CACHE]);
+    const keep = new Set([SHELL_CACHE, RUNTIME_CACHE, ALARM_STATE_CACHE]);
     event.waitUntil(
         caches.keys()
             .then((keys) => Promise.all(
@@ -44,6 +97,35 @@ self.addEventListener('fetch', (event) => {
     const url = new URL(req.url);
 
     if (url.origin === self.location.origin) {
+        // Serve ephemeral active ringing alarm snapshot to cold-booted / resumed PWA windows
+        if (url.pathname === ACTIVE_ALARM_URL) {
+            event.respondWith(
+                (async () => {
+                    try {
+                        const cache = await caches.open(ALARM_STATE_CACHE);
+                        const hit = await cache.match(ACTIVE_ALARM_URL);
+                        if (hit) {
+                            const data = await hit.json();
+                            if (data && data.active && (Date.now() - (data.saved_at || 0)) < 30 * 60000) {
+                                return new Response(JSON.stringify(data), {
+                                    status: 200,
+                                    headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' },
+                                });
+                            }
+                            await cache.delete(ACTIVE_ALARM_URL);
+                        }
+                    } catch {
+                        // ignore
+                    }
+                    return new Response(JSON.stringify({ active: false }), {
+                        status: 200,
+                        headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' },
+                    });
+                })()
+            );
+            return;
+        }
+
         // Never intercept dynamic API or Socket.IO endpoints
         if (url.pathname.startsWith('/api/') || url.pathname.startsWith('/socket.io/')) {
             return;
@@ -124,12 +206,14 @@ function showResilientNotification(title, options) {
             body: options.body || '',
             icon: '/static/icons/icon-192x192.png',
             tag: options.tag || 'calindar-reminder',
+            renotify: true,
+            requireInteraction: true,
             data: options.data || { url: '/' },
         })
     );
 }
 
-// Background & Lock-Screen Encrypted Web Push Delivery
+// Background & Lock-Screen Encrypted Web Push Delivery (Standard + Persistent Alarm Mode)
 self.addEventListener('push', (event) => {
     let payload = {};
     if (event.data) {
@@ -143,37 +227,71 @@ self.addEventListener('push', (event) => {
         }
     }
 
-    const title = payload.title || '🔔 Calindar Reminder';
-    const safeTag = payload.tag || 'calindar-reminder';
-    const options = {
+    const isAlarm = Boolean(payload.alarm_mode);
+    const title = payload.title || (isAlarm ? '⏰ Calindar Alarm' : '🔔 Calindar Reminder');
+    const alarmKey = payload.alarm_key || payload.dispatch_key || '';
+    const burstIdx = payload.burst_index || 1;
+    const safeTag = payload.tag || (
+        isAlarm && alarmKey
+            ? `calindar-${alarmKey}-b${burstIdx}`
+            : (alarmKey ? `calindar-${alarmKey}` : 'calindar-reminder')
+    );
+
+    const notifData = {
+        url: payload.url || (isAlarm ? '/?alarm_ring=1' : '/'),
+        title,
+        event_title: payload.event_title || '',
         body: payload.body || 'You have an upcoming shared reminder.',
+        tag: safeTag,
+        dispatch_key: payload.dispatch_key || '',
+        alarm_key: alarmKey,
+        ack_token: payload.ack_token || '',
+        alarm_mode: isAlarm,
+        burst_index: burstIdx,
+        total_bursts: payload.total_bursts || 1,
+        event_id: payload.event_id || null,
+        note_id: payload.note_id || null,
+        kind: payload.kind || '',
+    };
+
+    const options = {
+        body: notifData.body,
         icon: '/static/icons/icon-192x192.png',
         badge: '/static/icons/icon-192x192.png',
         tag: safeTag,
+        silent: false,
         renotify: true,
         requireInteraction: true,
-        vibrate: [240, 100, 240, 100, 280],
-        data: {
-            url: payload.url || '/',
-            dispatch_key: payload.dispatch_key || '',
-            event_id: payload.event_id || null,
-            note_id: payload.note_id || null,
-        },
+        vibrate: isAlarm
+            ? [650, 160, 650, 160, 650, 160, 850, 200, 850]
+            : [280, 100, 280, 100, 320],
+        data: notifData,
     };
 
-    event.waitUntil(
-        Promise.all([
-            showResilientNotification(title, options),
-            self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then((clients) => {
-                for (const client of clients) {
-                    client.postMessage({
-                        type: 'PUSH_RECEIVED',
-                        payload,
-                    });
-                }
-            }),
-        ])
-    );
+    if (isAlarm) {
+        options.actions = [
+            { action: 'stop_alarm', title: '🛑 Stop Alarm' },
+            { action: 'snooze_10', title: '💤 Snooze 10m' },
+        ];
+    }
+
+    const tasks = [
+        showResilientNotification(title, options),
+        self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then((clients) => {
+            for (const client of clients) {
+                client.postMessage({
+                    type: 'PUSH_RECEIVED',
+                    payload: { ...payload, ...notifData },
+                });
+            }
+        }),
+    ];
+
+    if (isAlarm) {
+        tasks.unshift(saveActiveAlarmSnapshot(notifData));
+    }
+
+    event.waitUntil(Promise.all(tasks));
 });
 
 // Auto-heal rotated FCM / APNs push tokens in the background
@@ -216,31 +334,144 @@ self.addEventListener('message', (event) => {
     const data = event.data || {};
     if (data.type === 'SKIP_WAITING') {
         self.skipWaiting();
-    } else if (data.type === 'SHOW_NOTIFICATION' && data.title) {
+    } else if (data.type === 'CLEAR_ALARM_STATE') {
         event.waitUntil(
-            showResilientNotification(data.title, {
-                body: data.body || '',
-                icon: '/static/icons/icon-192x192.png',
-                badge: '/static/icons/icon-192x192.png',
-                vibrate: [220, 100, 220],
-                renotify: true,
-                requireInteraction: true,
-                tag: data.tag || 'calindar-reminder',
-                data: { url: '/' },
-            })
+            Promise.all([
+                clearActiveAlarmSnapshot(),
+                closeMatchingNotifications(data.alarm_key || data.tag || ''),
+            ])
         );
+    } else if (data.type === 'SHOW_NOTIFICATION' && data.title) {
+        const isAlarm = Boolean(data.alarm_mode);
+        const notifOpts = {
+            body: data.body || '',
+            icon: '/static/icons/icon-192x192.png',
+            badge: '/static/icons/icon-192x192.png',
+            vibrate: isAlarm ? [520, 160, 520, 160, 700] : [220, 100, 220],
+            renotify: true,
+            requireInteraction: true,
+            tag: data.tag || 'calindar-reminder',
+            data: {
+                url: isAlarm ? '/?alarm_ring=1' : '/',
+                alarm_mode: isAlarm,
+                alarm_key: data.alarm_key || '',
+                dispatch_key: data.dispatch_key || '',
+                title: data.title,
+                event_title: data.event_title || data.title,
+                body: data.body || '',
+                event_id: data.event_id || null,
+            },
+        };
+        if (isAlarm) {
+            notifOpts.actions = [
+                { action: 'stop_alarm', title: '🛑 Stop Alarm' },
+                { action: 'snooze_10', title: '💤 Snooze 10m' },
+            ];
+        }
+        event.waitUntil(showResilientNotification(data.title, notifOpts));
     }
 });
 
 self.addEventListener('notificationclick', (event) => {
+    const action = event.action || '';
+    const d = event.notification.data || {};
+    const alarmKey = d.alarm_key || d.dispatch_key || '';
+    const ackToken = d.ack_token || '';
     event.notification.close();
-    const targetUrl = (event.notification.data && event.notification.data.url) || '/';
+
+    const getDeviceEndpoint = async () => {
+        try {
+            const sub = await self.registration.pushManager?.getSubscription();
+            return sub ? sub.endpoint : '';
+        } catch {
+            return '';
+        }
+    };
+
+    // 1. Direct lock-screen "Stop Alarm" button tap -> silence server bursts & open tabs without 401s
+    if (action === 'stop_alarm') {
+        event.waitUntil(
+            (async () => {
+                await clearActiveAlarmSnapshot();
+                await closeMatchingNotifications(alarmKey || event.notification.tag);
+                if (alarmKey) {
+                    const endpoint = await getDeviceEndpoint();
+                    await fetch('/api/push/alarm-ack', {
+                        method: 'POST',
+                        credentials: 'same-origin',
+                        headers: {
+                            'Content-Type': 'application/json',
+                            'X-Requested-With': 'CalindarPWA',
+                        },
+                        body: JSON.stringify({
+                            alarm_key: alarmKey,
+                            ack_token: ackToken,
+                            endpoint,
+                        }),
+                    }).catch(() => {});
+                }
+                const clients = await self.clients.matchAll({ type: 'window', includeUncontrolled: true });
+                for (const c of clients) {
+                    c.postMessage({ type: 'ALARM_STOPPED_FROM_SW', alarm_key: alarmKey });
+                }
+            })()
+        );
+        return;
+    }
+
+    // 2. Direct lock-screen "Snooze 10m" button tap -> arm server snooze push without 401s
+    if (action === 'snooze_10') {
+        event.waitUntil(
+            (async () => {
+                await clearActiveAlarmSnapshot();
+                await closeMatchingNotifications(alarmKey || event.notification.tag);
+                const endpoint = await getDeviceEndpoint();
+                await fetch('/api/push/alarm-snooze', {
+                    method: 'POST',
+                    credentials: 'same-origin',
+                    headers: {
+                        'Content-Type': 'application/json',
+                        'X-Requested-With': 'CalindarPWA',
+                    },
+                    body: JSON.stringify({
+                        alarm_key: alarmKey,
+                        ack_token: ackToken,
+                        endpoint,
+                        snooze_minutes: 10,
+                        title: d.event_title || d.title || 'Calindar Alarm',
+                        body: d.body || '',
+                        event_id: d.event_id || null,
+                    }),
+                }).catch(() => {});
+                const clients = await self.clients.matchAll({ type: 'window', includeUncontrolled: true });
+                for (const c of clients) {
+                    c.postMessage({
+                        type: 'ALARM_SNOOZED_FROM_SW',
+                        alarm_key: alarmKey,
+                        snooze_minutes: 10,
+                    });
+                }
+            })()
+        );
+        return;
+    }
+
+    // 3. Tapping the notification body -> focus or open Calindar (and trigger full-screen ringing alarm modal!)
+    const targetUrl = d.alarm_mode ? '/?alarm_ring=1' : (d.url || '/');
     event.waitUntil(
-        self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then((clientList) => {
+        (async () => {
+            const clientList = await self.clients.matchAll({ type: 'window', includeUncontrolled: true });
             for (const client of clientList) {
-                if ('focus' in client) return client.focus();
+                if (d.alarm_mode) {
+                    client.postMessage({ type: 'OPEN_RINGING_ALARM', payload: d });
+                }
+                if ('focus' in client) {
+                    return client.focus();
+                }
             }
-            if (self.clients.openWindow) return self.clients.openWindow(targetUrl);
-        })
+            if (self.clients.openWindow) {
+                return self.clients.openWindow(targetUrl);
+            }
+        })()
     );
 });

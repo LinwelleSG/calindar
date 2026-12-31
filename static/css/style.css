@@ -3687,3 +3687,292 @@ button:disabled {
     from { opacity: 0; transform: translateY(10px); }
     to { opacity: 1; transform: translateY(0); }
 }
+
+/* =========================================================================
+   Phone Alarm Mode Toggle & Full-Screen Ringing Alarm Overlay
+   ========================================================================= */
+
+.alarm-mode-toggle-card {
+    background: var(--accent-soft);
+    border: 1px solid rgba(200, 109, 81, 0.28);
+    border-radius: var(--radius-md);
+    padding: 0.68rem 0.85rem;
+    display: flex;
+    flex-direction: column;
+    gap: 0.52rem;
+}
+
+.alarm-card-top {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 0.6rem;
+}
+
+.alarm-device-notice {
+    font-size: 0.77rem;
+    line-height: 1.38;
+    padding: 0.5rem 0.65rem;
+    border-radius: var(--radius-sm);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.55rem;
+    flex-wrap: wrap;
+}
+
+.alarm-device-notice.ok {
+    background: var(--sage-soft);
+    color: var(--sage);
+    font-weight: 600;
+}
+
+.alarm-device-notice.warn {
+    background: var(--amber-soft);
+    color: var(--text-main);
+    border: 1px solid rgba(201, 138, 59, 0.38);
+}
+
+.alarm-switch-label {
+    align-items: flex-start !important;
+    gap: 0.65rem !important;
+}
+
+.alarm-switch-label input[type="checkbox"] {
+    margin-top: 0.18rem;
+}
+
+.alarm-switch-copy {
+    display: flex;
+    flex-direction: column;
+    gap: 0.12rem;
+    min-width: 0;
+}
+
+.alarm-switch-copy strong {
+    font-size: 0.86rem;
+    font-weight: 700;
+    color: var(--text-main);
+    display: inline-flex;
+    align-items: center;
+    gap: 0.38rem;
+}
+
+.alarm-switch-copy strong i {
+    color: var(--accent);
+}
+
+.alarm-switch-copy small {
+    font-size: 0.76rem;
+    color: var(--text-secondary);
+    line-height: 1.35;
+}
+
+.btn-alarm-outline {
+    background: var(--accent-soft);
+    color: var(--accent);
+    border: 1px solid rgba(200, 109, 81, 0.38);
+    font-weight: 700;
+}
+
+.btn-alarm-outline:hover:not(:disabled) {
+    background: var(--accent);
+    color: #fff;
+    border-color: var(--accent);
+}
+
+.alarm-ringing-backdrop {
+    position: fixed;
+    inset: 0;
+    z-index: 260;
+    background: radial-gradient(circle at 50% 28%, rgba(200, 109, 81, 0.32), rgba(16, 13, 11, 0.96) 68%);
+    backdrop-filter: blur(14px);
+    -webkit-backdrop-filter: blur(14px);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: calc(1.25rem + env(safe-area-inset-top, 0px)) 1.15rem calc(1.5rem + env(safe-area-inset-bottom, 0px));
+    animation: fadeIn 0.2s ease-out;
+}
+
+.alarm-ringing-backdrop[hidden] {
+    display: none !important;
+}
+
+.alarm-ringing-card {
+    width: 100%;
+    max-width: 410px;
+    background: rgba(28, 23, 20, 0.92);
+    border: 1px solid rgba(235, 146, 115, 0.38);
+    border-radius: 28px;
+    padding: 2rem 1.45rem 1.65rem;
+    box-shadow: 0 28px 70px rgba(0, 0, 0, 0.62), 0 0 48px rgba(200, 109, 81, 0.26);
+    text-align: center;
+    color: #FAF7F2;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 0.75rem;
+}
+
+.alarm-live-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.42rem;
+    font-size: 0.73rem;
+    font-weight: 800;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+    padding: 0.28rem 0.78rem;
+    border-radius: 999px;
+    background: rgba(200, 109, 81, 0.24);
+    color: #F4A98E;
+    border: 1px solid rgba(244, 169, 142, 0.36);
+}
+
+.alarm-bell-stage {
+    position: relative;
+    width: 104px;
+    height: 104px;
+    margin: 0.55rem 0 0.25rem;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+}
+
+.alarm-bell-circle {
+    position: relative;
+    z-index: 2;
+    width: 78px;
+    height: 78px;
+    border-radius: 50%;
+    background: linear-gradient(135deg, #E07A5F, #C86D51);
+    color: #fff;
+    font-size: 2rem;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    box-shadow: 0 12px 28px rgba(200, 109, 81, 0.5);
+    animation: alarmBellShake 0.85s ease-in-out infinite;
+}
+
+.alarm-ripple {
+    position: absolute;
+    inset: 10px;
+    border-radius: 50%;
+    border: 2px solid rgba(235, 146, 115, 0.6);
+    animation: alarmRippleExpand 1.9s cubic-bezier(0.16, 1, 0.3, 1) infinite;
+}
+
+.alarm-ripple.r2 {
+    animation-delay: 0.95s;
+}
+
+.alarm-clock-now {
+    font-family: var(--font-serif);
+    font-size: 2.65rem;
+    font-weight: 700;
+    line-height: 1.05;
+    letter-spacing: -0.02em;
+    color: #FFFFFF;
+}
+
+.alarm-event-title {
+    font-size: 1.32rem;
+    font-weight: 700;
+    line-height: 1.28;
+    color: #FAF7F2;
+    margin: 0;
+    max-width: 100%;
+    word-break: break-word;
+}
+
+.alarm-event-meta {
+    font-size: 0.9rem;
+    color: rgba(250, 247, 242, 0.76);
+    line-height: 1.42;
+    margin: 0 0 0.35rem;
+}
+
+.alarm-audio-unlock-pill {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 0.45rem;
+    padding: 0.48rem 0.95rem;
+    border-radius: 999px;
+    border: 1px solid rgba(244, 192, 110, 0.55);
+    background: rgba(201, 138, 59, 0.25);
+    color: #FFD699;
+    font-size: 0.8rem;
+    font-weight: 700;
+    cursor: pointer;
+    animation: alarmAudioPulse 1.4s ease-in-out infinite;
+}
+
+.alarm-controls-stack {
+    width: 100%;
+    display: flex;
+    flex-direction: column;
+    gap: 0.65rem;
+    margin-top: 0.45rem;
+}
+
+.btn-alarm-stop {
+    background: linear-gradient(135deg, #E25B4B, #C84333);
+    color: #fff;
+    border: none;
+    padding: 0.96rem 1.2rem;
+    font-size: 1.04rem;
+    font-weight: 800;
+    border-radius: 16px;
+    box-shadow: 0 10px 24px rgba(200, 67, 51, 0.42);
+}
+
+.btn-alarm-stop:hover {
+    filter: brightness(1.07);
+}
+
+.alarm-snooze-row {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 0.6rem;
+    width: 100%;
+}
+
+.btn-alarm-snooze {
+    background: rgba(255, 255, 255, 0.1);
+    color: #FAF7F2;
+    border: 1px solid rgba(255, 255, 255, 0.2);
+    padding: 0.78rem 0.75rem;
+    font-size: 0.88rem;
+    font-weight: 700;
+    border-radius: 14px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 0.4rem;
+}
+
+.btn-alarm-snooze:hover {
+    background: rgba(255, 255, 255, 0.18);
+}
+
+@keyframes alarmBellShake {
+    0%, 100% { transform: rotate(0deg) scale(1); }
+    15% { transform: rotate(15deg) scale(1.04); }
+    30% { transform: rotate(-14deg) scale(1.04); }
+    45% { transform: rotate(11deg) scale(1.02); }
+    60% { transform: rotate(-9deg) scale(1.02); }
+    75% { transform: rotate(4deg) scale(1); }
+}
+
+@keyframes alarmRippleExpand {
+    0% { transform: scale(0.85); opacity: 0.85; }
+    100% { transform: scale(1.58); opacity: 0; }
+}
+
+@keyframes alarmAudioPulse {
+    0%, 100% { transform: scale(1); }
+    50% { transform: scale(1.03); }
+}

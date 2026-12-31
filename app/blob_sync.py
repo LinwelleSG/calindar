@@ -15,7 +15,7 @@ import secrets
 import sqlite3
 import threading
 import time
-from flask import Flask, request
+from flask import Flask, g, has_request_context, request
 
 logger = logging.getLogger(__name__)
 
@@ -100,7 +100,7 @@ def pull_latest_snapshot(app: Flask, db, is_read_only: bool = False) -> None:
         and not app.testing
         and os.path.exists(db_path)
         and _loaded_by_db_path.get(db_path)
-        and (now_mono - _last_pull_check_mono.get(db_path, 0.0)) < 1.5
+        and (now_mono - _last_pull_check_mono.get(db_path, -1000.0)) < 1.5
     ):
         return
 
@@ -201,11 +201,31 @@ def push_latest_snapshot(app: Flask, db) -> None:
             logger.error('Failed to upload SQLite snapshot to Vercel Blob: %s', exc)
 
 
+def flush_blob_snapshot_now(app: Flask, db) -> None:
+    """
+    Immediately upload committed SQLite state to Vercel Blob BEFORE dispatching
+    external Web Pushes or Vercel Queue jobs so partner containers & queue workers
+    always read the newly committed rows with zero race window.
+    """
+    if not is_blob_sync_active(app):
+        return
+    push_latest_snapshot(app, db)
+    if has_request_context():
+        g._blob_pushed_clean = True
+
+
+def mark_blob_snapshot_dirty() -> None:
+    """Mark request-scoped Blob state dirty if post-commit side effects wrote additional DB rows."""
+    if has_request_context():
+        g._blob_pushed_clean = False
+
+
 def register_blob_sync(app: Flask, db) -> None:
     @app.before_request
     def _blob_before_request():
         if not is_blob_sync_active(app):
             return None
+        g._blob_pushed_clean = False
         if request.path.startswith('/api/') or request.path == '/health':
             is_ro = request.method in ('GET', 'HEAD', 'OPTIONS')
             pull_latest_snapshot(app, db, is_read_only=is_ro)
@@ -214,6 +234,8 @@ def register_blob_sync(app: Flask, db) -> None:
     @app.after_request
     def _blob_after_request(response):
         if not is_blob_sync_active(app):
+            return response
+        if getattr(g, '_blob_pushed_clean', False):
             return response
         if (
             request.path.startswith('/api/')

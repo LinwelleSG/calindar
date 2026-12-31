@@ -206,6 +206,71 @@
         return outputArray;
     }
 
+    function createAlarmWavBlobUrl(loud = true) {
+        const sampleRate = 22050;
+        const durationSec = loud ? 1.6 : 2.0;
+        const numSamples = Math.floor(sampleRate * durationSec);
+        const buffer = new ArrayBuffer(44 + numSamples * 2);
+        const view = new DataView(buffer);
+
+        const writeAscii = (offset, str) => {
+            for (let i = 0; i < str.length; i++) {
+                view.setUint8(offset + i, str.charCodeAt(i));
+            }
+        };
+
+        writeAscii(0, 'RIFF');
+        view.setUint32(4, 36 + numSamples * 2, true);
+        writeAscii(8, 'WAVE');
+        writeAscii(12, 'fmt ');
+        view.setUint32(16, 16, true);
+        view.setUint16(20, 1, true); // PCM
+        view.setUint16(22, 1, true); // Mono
+        view.setUint32(24, sampleRate, true);
+        view.setUint32(28, sampleRate * 2, true);
+        view.setUint16(32, 2, true);
+        view.setUint16(34, 16, true);
+        writeAscii(36, 'data');
+        view.setUint32(40, numSamples * 2, true);
+
+        const pulses = [
+            { s: 0.00, e: 0.135, f: 880.0 },
+            { s: 0.165, e: 0.30, f: 1174.66 },
+            { s: 0.33, e: 0.465, f: 880.0 },
+            { s: 0.495, e: 0.65, f: 1174.66 },
+        ];
+
+        for (let i = 0; i < numSamples; i++) {
+            const t = i / sampleRate;
+            let sample = 0;
+            if (loud) {
+                for (let pIdx = 0; pIdx < pulses.length; pIdx++) {
+                    const p = pulses[pIdx];
+                    if (t >= p.s && t <= p.e) {
+                        const localT = t - p.s;
+                        const len = p.e - p.s;
+                        const env = Math.min(1, localT / 0.006, (len - localT) / 0.008);
+                        const w = 2 * Math.PI * p.f * localT;
+                        // Rich multi-harmonic alarm clock waveform (projects loudly on tiny phone speakers & bypasses iOS mute switch via <audio>)
+                        const raw = (
+                            0.56 * Math.sin(w) +
+                            0.28 * Math.sin(2 * w) +
+                            0.16 * Math.sin(3 * w)
+                        );
+                        sample = Math.max(-1, Math.min(1, raw * env * 0.94));
+                        break;
+                    }
+                }
+            } else {
+                // Sub-audible non-zero keep-alive PCM (-80 dBFS) so iOS/Android keep hardware audio clock active while screen is locked
+                sample = Math.sin(2 * Math.PI * 24 * t) * 0.00012;
+            }
+            view.setInt16(44 + i * 2, Math.round(sample * 32767), true);
+        }
+
+        return URL.createObjectURL(new Blob([buffer], { type: 'audio/wav' }));
+    }
+
     // =========================================================================
     // Main Application Class
     // =========================================================================
@@ -260,7 +325,25 @@
             this.optimisticDeletedEventIds = new Set();
             this.optimisticDeletedNoteIds = new Set();
 
+            // Persistent Phone Alarm Mode state (HTML5 WAV <audio> + Web Audio + MediaSession lock-screen bridge)
+            this.sharedAudioCtx = null;
+            this.loudAlarmWavUrl = createAlarmWavBlobUrl(true);
+            this.standbyWavUrl = createAlarmWavBlobUrl(false);
+            this.mediaAlarmEl = null;
+            this.mediaAudioMode = 'idle'; // 'idle' | 'standby' | 'ringing'
+            this.mediaUnlocked = false;
+            this.scheduledClientAlarms = []; // [{ triggerMs, payload }]
+            this.activeRingingAlarm = null;
+            this.alarmBeepInterval = null;
+            this.alarmVibrateInterval = null;
+            this.alarmClockInterval = null;
+            this.alarmAutoStopTimeout = null;
+            this.localSnoozeTimeouts = new Map();
+            this.alarmWakeLock = null;
+            this.dismissedAlarmKeys = new Set();
+
             this.initTheme();
+            this.initAudioUnlockWarmup();
             this.initServiceWorkerMessages();
             this.initPwaInstallAndConnectivity();
             this.captureUrlParams();
@@ -310,10 +393,186 @@
             return /Android|iPhone|iPad|iPod|Mobile/i.test(ua) || this.isIosDevice();
         }
 
+        ensureMediaAlarmElement() {
+            if (this.mediaAlarmEl) return this.mediaAlarmEl;
+            const audio = document.createElement('audio');
+            audio.setAttribute('playsinline', '');
+            audio.setAttribute('webkit-playsinline', '');
+            audio.preload = 'auto';
+            audio.loop = true;
+            audio.style.display = 'none';
+            document.body.appendChild(audio);
+
+            // Driven by hardware audio decoder clock — keeps firing 4x/sec EVEN WHILE PHONE SCREEN IS LOCKED!
+            audio.addEventListener('timeupdate', () => {
+                if (this.mediaAudioMode === 'standby' && this.user) {
+                    this.checkScheduledClientAlarms();
+                    this.checkDueReminders();
+                }
+            });
+            this.mediaAlarmEl = audio;
+            return audio;
+        }
+
+        unlockAudioOnUserGesture() {
+            try {
+                const Ctx = window.AudioContext || window.webkitAudioContext;
+                if (Ctx) {
+                    if (!this.sharedAudioCtx || this.sharedAudioCtx.state === 'closed') {
+                        this.sharedAudioCtx = new Ctx();
+                    }
+                    if (this.sharedAudioCtx.state === 'suspended') {
+                        this.sharedAudioCtx.resume().catch(() => {});
+                    }
+                    const buf = this.sharedAudioCtx.createBuffer(1, 1, 22050);
+                    const src = this.sharedAudioCtx.createBufferSource();
+                    src.buffer = buf;
+                    src.connect(this.sharedAudioCtx.destination);
+                    src.start(0);
+                }
+            } catch {
+                // ignore
+            }
+
+            try {
+                const audio = this.ensureMediaAlarmElement();
+                if (!this.mediaUnlocked && this.mediaAudioMode === 'idle') {
+                    audio.src = this.standbyWavUrl;
+                    audio.volume = 0.01;
+                    const p = audio.play();
+                    if (p && typeof p.then === 'function') {
+                        p.then(() => {
+                            this.mediaUnlocked = true;
+                            if (this.mediaAudioMode === 'idle' && !this.hasNearTermAlarmWithin(90 * 60000)) {
+                                audio.pause();
+                            } else if (this.mediaAudioMode === 'idle') {
+                                this.mediaAudioMode = 'standby';
+                            }
+                        }).catch(() => {});
+                    }
+                } else if (this.activeRingingAlarm && this.mediaAudioMode === 'ringing' && audio.paused) {
+                    audio.volume = 1.0;
+                    audio.play().catch(() => {});
+                }
+            } catch {
+                // ignore
+            }
+
+            if (this.activeRingingAlarm) {
+                const hintBtn = document.getElementById('alarmTapAudioHint');
+                if (hintBtn && (!this.mediaAlarmEl || !this.mediaAlarmEl.paused)) {
+                    hintBtn.hidden = true;
+                }
+            }
+        }
+
+        initAudioUnlockWarmup() {
+            const onGesture = () => {
+                this.unlockAudioOnUserGesture();
+                if (this.user && !this.activeRingingAlarm) {
+                    this.syncLockedScreenAudioStandby();
+                }
+            };
+            // Use click & touchend (trusted user-activation events for HTML5 <audio> & Web Audio on iOS Safari + Android Chrome)
+            document.addEventListener('click', onGesture, { passive: true });
+            document.addEventListener('touchend', onGesture, { passive: true });
+            document.addEventListener('keydown', onGesture, { passive: true });
+        }
+
+        hasNearTermAlarmWithin(windowMs = 90 * 60000) {
+            const nowMs = Date.now();
+            for (const item of this.scheduledClientAlarms) {
+                if (!this.dismissedAlarmKeys.has(item.payload.alarm_key) && item.triggerMs <= nowMs + windowMs && item.triggerMs >= nowMs - 60000) {
+                    return true;
+                }
+            }
+            if (!this.user || !Array.isArray(this.events)) return false;
+            const fired = this.getFiredMap();
+            const occs = expandEventsForRange(this.events, new Date(nowMs - 2 * 60000), new Date(nowMs + windowMs + 3600000));
+            for (const occ of occs) {
+                if (occ._optimistic || Number(occ.id) <= 0) continue;
+                if (occ.alarm_mode === false) continue;
+                const remMins = Number(occ.reminder_minutes);
+                if (isNaN(remMins) || remMins < 0) continue;
+                const dKey = makeEventDispatchKey(occ.id, occ.occurrenceStart, remMins);
+                if (fired[dKey] || this.dismissedAlarmKeys.has(dKey)) continue;
+                const trigMs = occ.occurrenceStart.getTime() - remMins * 60000;
+                if (trigMs >= nowMs - 30000 && trigMs <= nowMs + windowMs) {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        syncLockedScreenAudioStandby() {
+            if (this.activeRingingAlarm || this.mediaAudioMode === 'ringing') return;
+            const audio = this.ensureMediaAlarmElement();
+            if (this.hasNearTermAlarmWithin(90 * 60000)) {
+                if (this.mediaAudioMode !== 'standby' || audio.paused) {
+                    this.mediaAudioMode = 'standby';
+                    if (!audio.src || audio.src !== this.standbyWavUrl) {
+                        audio.src = this.standbyWavUrl;
+                    }
+                    audio.loop = true;
+                    audio.volume = 0.01;
+                    audio.play().then(() => {
+                        this.mediaUnlocked = true;
+                    }).catch(() => {
+                        this.mediaAudioMode = 'idle';
+                    });
+                }
+            } else if (this.mediaAudioMode === 'standby') {
+                this.mediaAudioMode = 'idle';
+                audio.pause();
+            }
+        }
+
+        queueClientLockedScreenAlarm(triggerMs, alarmPayload) {
+            const aKey = alarmPayload.alarm_key || alarmPayload.dispatch_key;
+            this.scheduledClientAlarms = this.scheduledClientAlarms.filter(x => x.payload.alarm_key !== aKey);
+            this.scheduledClientAlarms.push({ triggerMs, payload: alarmPayload });
+            this.syncLockedScreenAudioStandby();
+        }
+
+        checkScheduledClientAlarms() {
+            if (this.scheduledClientAlarms.length === 0) return;
+            const nowMs = Date.now();
+            const remaining = [];
+            for (const item of this.scheduledClientAlarms) {
+                const aKey = item.payload.alarm_key;
+                if (this.dismissedAlarmKeys.has(aKey)) continue;
+                if (nowMs >= item.triggerMs) {
+                    this.triggerRingingAlarm(item.payload);
+                } else {
+                    remaining.push(item);
+                }
+            }
+            this.scheduledClientAlarms = remaining;
+        }
+
         initServiceWorkerMessages() {
             if (!('serviceWorker' in navigator)) return;
             navigator.serviceWorker.addEventListener('message', (event) => {
                 const msg = event.data || {};
+                if (msg.type === 'ALARM_STOPPED_FROM_SW') {
+                    if (msg.alarm_key) this.dismissedAlarmKeys.add(msg.alarm_key);
+                    this.stopAlarmRingingLoop();
+                    return;
+                }
+                if (msg.type === 'ALARM_SNOOZED_FROM_SW') {
+                    if (msg.alarm_key) this.dismissedAlarmKeys.add(msg.alarm_key);
+                    this.stopAlarmRingingLoop();
+                    this.toast(`💤 Alarm snoozed for ${msg.snooze_minutes || 10} minutes`, 'info');
+                    return;
+                }
+                if (msg.type === 'OPEN_RINGING_ALARM' && msg.payload) {
+                    const p = msg.payload;
+                    const aKey = p.alarm_key || p.dispatch_key || '';
+                    if (!aKey || !this.dismissedAlarmKeys.has(aKey)) {
+                        this.triggerRingingAlarm(p);
+                    }
+                    return;
+                }
                 if (msg.type === 'PUSH_RECEIVED' && msg.payload) {
                     const p = msg.payload;
                     if (p.dispatch_key) {
@@ -327,6 +586,13 @@
                     }
                     if (kind.startsWith('partner_') && this.user && navigator.onLine) {
                         this.refreshAllData().catch(() => {});
+                    }
+                    if (p.alarm_mode) {
+                        const aKey = p.alarm_key || p.dispatch_key || '';
+                        if (!aKey || !this.dismissedAlarmKeys.has(aKey)) {
+                            this.triggerRingingAlarm(p);
+                        }
+                        return;
                     }
                     this.toast(p.body || 'Reminder time reached', 'reminder', p.title || '🔔 Reminder', 9500);
                     this.playSoftChime();
@@ -454,6 +720,48 @@
                     ? 'Lock-screen push alerts active on this device'
                     : 'Tap to enable phone & device reminder notifications';
             }
+            this.updateEventAlarmDeviceNotice();
+        }
+
+        updateEventAlarmDeviceNotice() {
+            const box = document.getElementById('eventAlarmDeviceNotice');
+            if (!box) return;
+            const remMins = Number(document.getElementById('eventReminderSelect')?.value ?? 15);
+            if (remMins < 0) {
+                box.hidden = true;
+                return;
+            }
+            box.hidden = false;
+
+            if (this.pushSubscribedOnDevice && localStorage.getItem('calindar_notif_muted') !== '1') {
+                box.className = 'alarm-device-notice ok';
+                box.innerHTML = `<span><i class="fa-solid fa-circle-check"></i> This device is linked — lock-screen push &amp; loud speaker alarm ready.</span>`;
+                return;
+            }
+
+            if (this.isIosDevice() && !this.isStandaloneMode()) {
+                box.className = 'alarm-device-notice warn';
+                box.innerHTML = `
+                    <span><i class="fa-solid fa-mobile-screen-button"></i> <strong>iPhone Lock-Screen Setup:</strong> Tap Safari's <strong>Share → Add to Home Screen</strong> so Apple allows 24/7 closed-app lock-screen alarms (or keep this tab open before locking).</span>
+                `;
+                return;
+            }
+
+            box.className = 'alarm-device-notice warn';
+            box.innerHTML = `
+                <span><i class="fa-solid fa-triangle-exclamation"></i> Lock-screen notifications aren't enabled on this phone yet.</span>
+                <button type="button" class="btn btn-primary btn-sm" id="inlineEnableEventAlarmBtn">
+                    <i class="fa-solid fa-bell"></i> Enable on This Phone
+                </button>
+            `;
+            document.getElementById('inlineEnableEventAlarmBtn')?.addEventListener('click', async () => {
+                this.unlockAudioOnUserGesture();
+                const ok = await this.enablePushOnThisDevice();
+                this.updateEventAlarmDeviceNotice();
+                if (ok) {
+                    this.toast('Lock-screen alerts & Phone Alarm Mode enabled on this device!', 'success');
+                }
+            });
         }
 
         updatePushPromptBanner() {
@@ -755,6 +1063,7 @@
             const iosHint = document.getElementById('notifIosHint');
             const toggleBtn = document.getElementById('notifModalToggleBtn');
             const testBtn = document.getElementById('sendTestPushBtn');
+            const testAlarmBtn = document.getElementById('sendTestAlarmBtn');
             if (!badge || !desc || !toggleBtn) return;
 
             const iosNeedsInstall = this.isIosDevice() && !this.isStandaloneMode();
@@ -773,37 +1082,41 @@
                 desc.textContent = 'Notifications are blocked in your browser or phone Settings. Allow Notifications for Calindar in Settings, then tap Retry below.';
                 toggleBtn.innerHTML = '<i class="fa-solid fa-bell"></i><span>Retry Enabling Alerts</span>';
                 if (testBtn) testBtn.disabled = true;
+                if (testAlarmBtn) testAlarmBtn.disabled = true;
             } else if (this.lastPushError) {
                 badge.classList.add('blocked');
                 badge.textContent = 'Setup Action Needed';
                 desc.textContent = this.lastPushError;
                 toggleBtn.innerHTML = '<i class="fa-solid fa-bell"></i><span>Try Enabling Alerts Again</span>';
                 if (testBtn) testBtn.disabled = false;
+                if (testAlarmBtn) testAlarmBtn.disabled = false;
             } else if (this.pushSubscribedOnDevice && !muted) {
                 badge.classList.add('active');
                 badge.textContent = isMobile
                     ? '✓ Phone Lock-Screen Push Active'
                     : '✓ Computer Push Active';
                 if (!isMobile && !this.hasMobileDeviceSubscribed) {
-                    desc.textContent = 'Alerts are active on this computer. To receive notifications on your phone too, open calindar-by-lin.vercel.app on your phone and tap Enable Alerts once.';
+                    desc.textContent = 'Alerts are active on this computer. To receive notifications on your phone too, open Calindar on your phone and tap Enable Alerts once.';
                 } else {
-                    desc.textContent = 'Encrypted background Web Push is active. You will receive notifications at the exact selected Reminder Alert time even when locked.';
+                    desc.textContent = 'Encrypted background Web Push + Phone Alarm Mode are active. Lock-screen alerts and repeated alarm bursts will ring right on time.';
                 }
                 toggleBtn.innerHTML = '<i class="fa-regular fa-bell-slash"></i><span>Mute Alerts on This Device</span>';
                 if (testBtn) {
                     testBtn.disabled = false;
                     testBtn.innerHTML = `<i class="fa-regular fa-paper-plane"></i><span>Send Test Alert (${Math.max(1, this.pushDevices.length)} Connected Device${this.pushDevices.length === 1 ? '' : 's'})</span>`;
                 }
+                if (testAlarmBtn) testAlarmBtn.disabled = false;
             } else {
                 badge.textContent = muted ? 'Muted on This Device' : 'Not Enabled on This Device Yet';
                 desc.textContent = iosNeedsInstall
                     ? 'Add Calindar to your iPhone/iPad Home Screen first, then open it from your Home Screen and tap Enable Alerts.'
-                    : 'Tap Enable Alerts below on this device to link lock-screen push reminders.';
+                    : 'Tap Enable Alerts below on this device to link lock-screen push reminders and Phone Alarm Mode.';
                 toggleBtn.innerHTML = '<i class="fa-solid fa-bell"></i><span>Enable Alerts on This Device</span>';
                 if (testBtn) {
                     testBtn.disabled = false;
                     testBtn.innerHTML = '<i class="fa-regular fa-paper-plane"></i><span>Enable &amp; Send Test Alert</span>';
                 }
+                if (testAlarmBtn) testAlarmBtn.disabled = false;
             }
         }
 
@@ -843,9 +1156,82 @@
             }
         }
 
-        // ---------------------------------------------------------------------
-        // PWA Install Prompt, iOS Detection & Offline Resilience
-        // ---------------------------------------------------------------------
+        previewLoudAlarmNow() {
+            this.unlockAudioOnUserGesture();
+            this.closeModal('notifModal');
+            const previewKey = `preview-alarm-${Date.now()}`;
+            this.triggerRingingAlarm({
+                alarm_mode: true,
+                alarm_key: previewKey,
+                dispatch_key: previewKey,
+                event_title: 'Alarm Sound & Vibration Check',
+                title: '⏰ Alarm Sound & Vibration Check',
+                body: 'Loud speaker alarm is active! Tap Stop Alarm below.',
+                tag: `calindar-${previewKey}`,
+                burst_index: 1,
+                total_bursts: 1,
+                is_preview: true,
+            });
+        }
+
+        async sendTestRingingAlarm() {
+            this.unlockAudioOnUserGesture();
+            const btn = document.getElementById('sendTestAlarmBtn');
+            await this.runLocked('test_alarm_push', btn, 'Arming 5s Alarm...', async () => {
+                try {
+                    const isIosTab = this.isIosDevice() && !this.isStandaloneMode();
+                    if (!this.pushSubscribedOnDevice && !isIosTab) {
+                        await this.enablePushOnThisDevice({ silentIfUnsupported: true });
+                    }
+
+                    const delaySec = 5;
+                    const localKey = `test-alarm-local-${Date.now()}`;
+                    let alarmKey = localKey;
+                    let ackToken = '';
+                    let serverMsg = 'Lock your phone screen NOW! Loud alarm rings in 5 seconds.';
+
+                    if (this.pushSubscribedOnDevice) {
+                        const res = await this.api('/api/push/test-alarm', {
+                            method: 'POST',
+                            body: { delay_seconds: delaySec },
+                        });
+                        this.applyServerPushDevices(res);
+                        alarmKey = res.alarm_key || localKey;
+                        ackToken = res.ack_token || '';
+                        if (res.message) serverMsg = res.message;
+                    }
+
+                    // Arm hardware-clocked <audio> standby bridge so even while the phone screen is locked,
+                    // loud continuous alarm audio + Web Push bursts fire right at T+5s!
+                    const alarmPayload = {
+                        alarm_mode: true,
+                        alarm_key: alarmKey,
+                        ack_token: ackToken,
+                        dispatch_key: alarmKey,
+                        event_title: 'Calindar Phone Alarm Test',
+                        title: '⏰ Calindar Phone Alarm Test',
+                        body: 'Locked-screen & loud speaker alarm test! Tap Stop Alarm or Snooze.',
+                        tag: `calindar-${alarmKey}-b1`,
+                        burst_index: 1,
+                        total_bursts: 5,
+                    };
+                    this.queueClientLockedScreenAlarm(Date.now() + delaySec * 1000, alarmPayload);
+                    setTimeout(() => this.checkScheduledClientAlarms(), delaySec * 1000 + 250);
+
+                    this.closeModal('notifModal');
+                    this.toast(
+                        serverMsg,
+                        'reminder',
+                        '⏰ LOCK YOUR PHONE NOW (5s)',
+                        8500
+                    );
+                } catch (err) {
+                    this.toast(err.message || 'Could not start test alarm', 'error', '', 6500);
+                } finally {
+                    this.refreshNotifModalUI();
+                }
+            });
+        }
 
         isStandaloneMode() {
             return (
@@ -968,7 +1354,7 @@
                 this.pendingShortcutAction = action;
             }
 
-            if (joinCode || action || params.get('source')) {
+            if (joinCode || action || params.get('source') || params.get('alarm_ring')) {
                 window.history.replaceState({}, '', '/');
             }
 
@@ -1217,6 +1603,7 @@
             this.selectedImportEntryKeys.clear();
             this.importEntryTimeOverrides = {};
             this.legendEditsDirty = false;
+            this.stopAlarmRingingLoop();
             this.closeMobileDrawers();
             this.showAuthView();
             this.toast('Signed out', 'info');
@@ -1248,6 +1635,21 @@
             }
 
             this.startReminderEngine();
+            this.checkPendingSwAlarm().catch(() => {});
+
+            if (!this._alarmVisibilityBound) {
+                this._alarmVisibilityBound = true;
+                document.addEventListener('visibilitychange', () => {
+                    if (document.visibilityState === 'visible') {
+                        if ('serviceWorker' in navigator) {
+                            navigator.serviceWorker.getRegistration('/').then((r) => r?.update().catch(() => {})).catch(() => {});
+                        }
+                        if (this.user) {
+                            this.checkPendingSwAlarm().catch(() => {});
+                        }
+                    }
+                });
+            }
 
             // Pending invite code
             const pendingCode = sessionStorage.getItem('calindar_pending_join');
@@ -1360,6 +1762,9 @@
 
             this.renderEverything();
             this.scheduleNextExactTimer();
+            if (this.mediaUnlocked && !this.activeRingingAlarm) {
+                this.syncLockedScreenAudioStandby();
+            }
         }
 
         updateSyncBadge(live) {
@@ -1411,7 +1816,7 @@
                 this.socket.disconnect();
             }
 
-            this.socket = io({ transports: ['websocket', 'polling'] });
+            this.socket = io({ transports: ['polling', 'websocket'] });
 
             this.socket.on('connect', () => {
                 this.updateSyncBadge(true);
@@ -1531,6 +1936,9 @@
             this.saveOfflineSnapshot();
             this.renderEverything();
             this.scheduleNextExactTimer();
+            if (this.mediaUnlocked && !this.activeRingingAlarm) {
+                this.syncLockedScreenAudioStandby();
+            }
         }
 
         removeEventLocal(eventId) {
@@ -1539,6 +1947,9 @@
             this.saveOfflineSnapshot();
             this.renderEverything();
             this.scheduleNextExactTimer();
+            if (this.mediaUnlocked && !this.activeRingingAlarm) {
+                this.syncLockedScreenAudioStandby();
+            }
         }
 
         upsertNoteLocal(note) {
@@ -1552,6 +1963,9 @@
             this.saveOfflineSnapshot();
             this.renderEverything();
             this.scheduleNextExactTimer();
+            if (this.mediaUnlocked && !this.activeRingingAlarm) {
+                this.syncLockedScreenAudioStandby();
+            }
         }
 
         recomputeCalendarCounts() {
@@ -2562,6 +2976,10 @@
                     : '15';
                 const remSel = document.getElementById('eventReminderSelect');
                 remSel.value = [...remSel.options].some(o => o.value === rawRem) ? rawRem : '15';
+                const alarmChk = document.getElementById('eventAlarmModeCheck');
+                if (alarmChk) {
+                    alarmChk.checked = existing.alarm_mode !== undefined ? Boolean(existing.alarm_mode) : (Number(rawRem) >= 0);
+                }
                 document.getElementById('eventLocationInput').value = existing.location || '';
                 document.getElementById('eventDescInput').value = existing.description || '';
 
@@ -2605,6 +3023,8 @@
                 document.getElementById('eventRecurrenceSelect').value = 'none';
                 document.getElementById('eventRecurrenceUntil').value = '';
                 document.getElementById('eventReminderSelect').value = '15';
+                const alarmChk = document.getElementById('eventAlarmModeCheck');
+                if (alarmChk) alarmChk.checked = true;
                 document.getElementById('eventLocationInput').value = '';
                 document.getElementById('eventDescInput').value = '';
                 document.getElementById('eventMetaAttribution').hidden = true;
@@ -2760,6 +3180,12 @@
             const startTime = document.getElementById('eventStartTime')?.value || '09:00';
             const rec = document.getElementById('eventRecurrenceSelect')?.value || 'none';
             const reminderMinutes = Number(document.getElementById('eventReminderSelect')?.value ?? 15);
+            const alarmRow = document.getElementById('eventAlarmModeRow');
+            if (alarmRow) {
+                alarmRow.hidden = reminderMinutes < 0;
+            }
+            this.updateEventAlarmDeviceNotice();
+            const alarmEnabled = Boolean(document.getElementById('eventAlarmModeCheck')?.checked);
             const now = new Date();
 
             if (allDay && rec === 'none' && startDate === toDateInputValue(now) && reminderMinutes < 0) {
@@ -2795,11 +3221,11 @@
             }
 
             if (rec === 'none' && alertDt.getTime() <= now.getTime()) {
-                hint.textContent = '🔔 Alert will ring right at event start!';
+                hint.textContent = `${alarmEnabled ? '⏰ Phone alarm' : '🔔 Alert'} will ring right at event start!`;
                 return;
             }
 
-            hint.textContent = `🔔 Alert will ring ${this.describeRelativeDate(alertDt, false)}`;
+            hint.textContent = `${alarmEnabled ? '⏰ Phone alarm' : '🔔 Alert'} will ring ${this.describeRelativeDate(alertDt, false)}`;
         }
 
         async handleEventSubmit(e) {
@@ -2819,6 +3245,7 @@
             const recurrence = document.getElementById('eventRecurrenceSelect').value;
             const recurrenceUntilRaw = document.getElementById('eventRecurrenceUntil').value;
             const reminder_minutes = Number(document.getElementById('eventReminderSelect').value);
+            const alarm_mode = reminder_minutes >= 0 && Boolean(document.getElementById('eventAlarmModeCheck')?.checked);
             const location = document.getElementById('eventLocationInput').value.trim();
             const description = document.getElementById('eventDescInput').value.trim();
 
@@ -2883,6 +3310,7 @@
                 recurrence,
                 recurrence_until: (recurrence !== 'none' && recurrenceUntilRaw) ? `${recurrenceUntilRaw}T23:59:59` : null,
                 reminder_minutes,
+                alarm_mode,
                 tz_offset_minutes: startDt.getTimezoneOffset(),
                 location,
                 description,
@@ -2890,6 +3318,30 @@
 
             const calObj = this.calendars.find(c => c.id === calendar_id);
             const submitBtn = document.getElementById('eventSubmitBtn');
+
+            // Unlock audio & request push permission SYNCHRONOUSLY inside the user's Save tap gesture
+            // so this phone actually subscribes to lock-screen Web Push instead of silently skipping!
+            this.unlockAudioOnUserGesture();
+            if (
+                reminder_minutes >= 0 &&
+                !this.pushSubscribedOnDevice &&
+                localStorage.getItem('calindar_notif_muted') !== '1' &&
+                !(this.isIosDevice() && !this.isStandaloneMode()) &&
+                ('Notification' in window) &&
+                Notification.permission !== 'denied'
+            ) {
+                // Request permission immediately before any network await so mobile browsers honor the user gesture
+                if (Notification.permission === 'default') {
+                    try {
+                        await Notification.requestPermission();
+                    } catch {
+                        // ignore
+                    }
+                }
+                if (Notification.permission === 'granted') {
+                    this.enablePushOnThisDevice({ silentIfUnsupported: true }).catch(() => {});
+                }
+            }
 
             await this.runLocked('event_form', submitBtn, isEdit ? 'Saving...' : 'Scheduling...', async () => {
                 if (isEdit) {
@@ -2937,6 +3389,7 @@
                         recurrence,
                         recurrence_until: body.recurrence_until,
                         reminder_minutes,
+                        alarm_mode,
                         tz_offset_minutes: body.tz_offset_minutes,
                         creator: this.user ? {
                             id: this.user.id,
@@ -2964,16 +3417,8 @@
                     }
                 }
 
-                // Quietly sync background push ONLY if permission is already granted (never block event creation!)
-                if (
-                    reminder_minutes >= 0 &&
-                    !this.pushSubscribedOnDevice &&
-                    localStorage.getItem('calindar_notif_muted') !== '1' &&
-                    ('Notification' in window) &&
-                    Notification.permission === 'granted'
-                ) {
-                    this.enablePushOnThisDevice({ silentIfUnsupported: true }).catch(() => {});
-                }
+                // Arm locked-screen hardware audio bridge if this event's alarm is within the next 90 minutes
+                this.syncLockedScreenAudioStandby();
             });
         }
 
@@ -3248,9 +3693,11 @@
             this.checkDueReminders();
             this.scheduleNextExactTimer();
             this.reminderTimer = setInterval(() => {
+                this.checkScheduledClientAlarms();
                 this.checkDueReminders();
                 this.scheduleNextExactTimer();
-            }, 10000);
+                this.syncLockedScreenAudioStandby();
+            }, 4000);
         }
 
         stopReminderEngine() {
@@ -3297,6 +3744,7 @@
 
             const occs = expandEventsForRange(this.events, new Date(nowMs - 5 * 60000), horizon);
             for (const occ of occs) {
+                if (occ._optimistic || Number(occ.id) <= 0) continue;
                 if (occ.reminder_minutes === null || occ.reminder_minutes === undefined) continue;
                 const remMins = Number(occ.reminder_minutes);
                 if (remMins < 0) continue;
@@ -3341,6 +3789,7 @@
 
             const occs = expandEventsForRange(this.events, new Date(nowMs - 10 * 60000), horizon);
             for (const occ of occs) {
+                if (occ._optimistic || Number(occ.id) <= 0) continue;
                 if (occ.reminder_minutes === null || occ.reminder_minutes === undefined) continue;
                 const remMins = Number(occ.reminder_minutes);
                 if (remMins < 0) continue;
@@ -3365,7 +3814,23 @@
                         body = `Tomorrow · ${formatReadableTime(occ.occurrenceStart)}`;
                     }
                     this.markReminderFired(dispatchKey);
-                    this.fireAlert(`🔔 ${occ.title}`, body, `calindar-${dispatchKey}`);
+                    const isAlarm = occ.alarm_mode !== false;
+                    if (isAlarm) {
+                        this.triggerRingingAlarm({
+                            alarm_mode: true,
+                            alarm_key: dispatchKey,
+                            dispatch_key: dispatchKey,
+                            event_id: occ.id,
+                            event_title: occ.title,
+                            title: `⏰ ${occ.title}`,
+                            body,
+                            tag: `calindar-${dispatchKey}-b1`,
+                            burst_index: 1,
+                            total_bursts: 8,
+                        });
+                    } else {
+                        this.fireAlert(`🔔 ${occ.title}`, body, `calindar-${dispatchKey}`);
+                    }
                 }
             }
 
@@ -3423,7 +3888,13 @@
             try {
                 const Ctx = window.AudioContext || window.webkitAudioContext;
                 if (!Ctx) return;
-                const ctx = new Ctx();
+                if (!this.sharedAudioCtx || this.sharedAudioCtx.state === 'closed') {
+                    this.sharedAudioCtx = new Ctx();
+                }
+                const ctx = this.sharedAudioCtx;
+                if (ctx.state === 'suspended') {
+                    ctx.resume().catch(() => {});
+                }
                 const notes = [587.33, 880];
                 notes.forEach((freq, idx) => {
                     const osc = ctx.createOscillator();
@@ -3441,6 +3912,417 @@
             } catch {
                 // ignore autoplay blocks
             }
+        }
+
+        // ---------------------------------------------------------------------
+        // Full-Screen Ringing Phone Alarm Engine (Looping Audio + Vibrate + Snooze)
+        // ---------------------------------------------------------------------
+
+        async checkPendingSwAlarm() {
+            if (!this.user) return;
+            try {
+                const res = await fetch('/calindar-active-alarm.json', { cache: 'no-store' });
+                if (!res.ok) return;
+                const data = await res.json();
+                if (!data || !data.active) return;
+                const aKey = data.alarm_key || data.dispatch_key || '';
+                if (aKey && this.dismissedAlarmKeys.has(aKey)) {
+                    this.clearSwAlarmState(aKey, data.tag);
+                    return;
+                }
+                this.triggerRingingAlarm(data);
+            } catch {
+                // ignore when Service Worker is not yet controlling page
+            }
+        }
+
+        clearSwAlarmState(alarmKey = '', tag = '') {
+            try {
+                if ('serviceWorker' in navigator && navigator.serviceWorker.controller) {
+                    navigator.serviceWorker.controller.postMessage({
+                        type: 'CLEAR_ALARM_STATE',
+                        alarm_key: alarmKey,
+                        tag,
+                    });
+                } else if ('serviceWorker' in navigator) {
+                    navigator.serviceWorker.getRegistration('/').then((reg) => {
+                        reg?.active?.postMessage({
+                            type: 'CLEAR_ALARM_STATE',
+                            alarm_key: alarmKey,
+                            tag,
+                        });
+                    }).catch(() => {});
+                }
+            } catch {
+                // ignore
+            }
+        }
+
+        playAlarmBeepPattern() {
+            let playedAny = false;
+
+            // 1. Primary Loud HTML5 <audio> WAV Driver (plays at full volume & bypasses iPhone Silent Mode switch!)
+            try {
+                const audio = this.ensureMediaAlarmElement();
+                if (this.mediaAudioMode !== 'ringing' || audio.src !== this.loudAlarmWavUrl) {
+                    this.mediaAudioMode = 'ringing';
+                    audio.src = this.loudAlarmWavUrl;
+                    audio.loop = true;
+                }
+                audio.muted = false;
+                audio.volume = 1.0;
+                if (audio.paused) {
+                    const p = audio.play();
+                    if (p && typeof p.then === 'function') {
+                        p.then(() => {
+                            this.mediaUnlocked = true;
+                            const h = document.getElementById('alarmTapAudioHint');
+                            if (h) h.hidden = true;
+                        }).catch(() => {
+                            const h = document.getElementById('alarmTapAudioHint');
+                            if (h) h.hidden = false;
+                        });
+                    }
+                } else {
+                    playedAny = true;
+                }
+            } catch {
+                // ignore
+            }
+
+            // 2. Secondary High-Gain Web Audio Dual-Oscillator Driver (extra harmonic punch on Android & Desktop)
+            try {
+                const Ctx = window.AudioContext || window.webkitAudioContext;
+                if (Ctx) {
+                    if (!this.sharedAudioCtx || this.sharedAudioCtx.state === 'closed') {
+                        this.sharedAudioCtx = new Ctx();
+                    }
+                    const ctx = this.sharedAudioCtx;
+                    if (ctx.state === 'suspended') {
+                        ctx.resume().catch(() => {});
+                    }
+                    if (ctx.state === 'running') {
+                        playedAny = true;
+                        const pulses = [
+                            { offset: 0.00, freq: 880.0 },
+                            { offset: 0.165, freq: 1174.66 },
+                            { offset: 0.33, freq: 880.0 },
+                            { offset: 0.495, freq: 1174.66 },
+                        ];
+                        for (const p of pulses) {
+                            const osc = ctx.createOscillator();
+                            const gain = ctx.createGain();
+                            osc.type = 'sawtooth';
+                            osc.frequency.value = p.freq;
+                            osc.connect(gain);
+                            gain.connect(ctx.destination);
+                            const t0 = ctx.currentTime + p.offset;
+                            gain.gain.setValueAtTime(0.001, t0);
+                            gain.gain.linearRampToValueAtTime(0.45, t0 + 0.012);
+                            gain.gain.setValueAtTime(0.42, t0 + 0.115);
+                            gain.gain.exponentialRampToValueAtTime(0.001, t0 + 0.145);
+                            osc.start(t0);
+                            osc.stop(t0 + 0.15);
+                        }
+                    }
+                }
+            } catch {
+                // ignore
+            }
+
+            const hintBtn = document.getElementById('alarmTapAudioHint');
+            if (hintBtn && playedAny) {
+                hintBtn.hidden = true;
+            }
+            return playedAny;
+        }
+
+        async acquireAlarmWakeLock() {
+            try {
+                if ('wakeLock' in navigator && document.visibilityState === 'visible') {
+                    this.alarmWakeLock = await navigator.wakeLock.request('screen');
+                }
+            } catch {
+                this.alarmWakeLock = null;
+            }
+        }
+
+        releaseAlarmWakeLock() {
+            if (this.alarmWakeLock) {
+                this.alarmWakeLock.release().catch(() => {});
+                this.alarmWakeLock = null;
+            }
+        }
+
+        updateAlarmLiveClock() {
+            const clockEl = document.getElementById('alarmClockNow');
+            if (clockEl) {
+                clockEl.textContent = formatReadableTime(new Date());
+            }
+        }
+
+        triggerRingingAlarm(alarmPayload) {
+            if (!alarmPayload) return;
+            const alarmKey = String(alarmPayload.alarm_key || alarmPayload.dispatch_key || `local-${Date.now()}`);
+            if (this.dismissedAlarmKeys.has(alarmKey)) return;
+
+            const isAlreadyRingingSame = Boolean(
+                this.activeRingingAlarm && this.activeRingingAlarm.alarm_key === alarmKey
+            );
+
+            const cleanTitle = (
+                alarmPayload.event_title ||
+                String(alarmPayload.title || 'Upcoming Alarm').replace(/^⏰\s*(RINGING\s*\(\d+\/\d+\)\s*·\s*)?/i, '')
+            ).trim() || 'Upcoming Alarm';
+
+            const prevAckToken = isAlreadyRingingSame ? (this.activeRingingAlarm?.ack_token || '') : '';
+            this.activeRingingAlarm = {
+                alarm_key: alarmKey,
+                ack_token: alarmPayload.ack_token || prevAckToken || '',
+                dispatch_key: alarmPayload.dispatch_key || alarmKey,
+                tag: alarmPayload.tag || `calindar-${alarmKey}`,
+                event_id: alarmPayload.event_id || null,
+                title: cleanTitle,
+                body: alarmPayload.body || 'Reminder time reached',
+                burst_index: alarmPayload.burst_index || 1,
+                total_bursts: alarmPayload.total_bursts || 8,
+                is_preview: Boolean(alarmPayload.is_preview),
+            };
+
+            const titleEl = document.getElementById('alarmEventTitle');
+            const metaEl = document.getElementById('alarmEventMeta');
+            const badgeEl = document.getElementById('alarmBurstBadge');
+            const modalEl = document.getElementById('ringingAlarmModal');
+            if (!modalEl) return;
+
+            if (titleEl) titleEl.textContent = cleanTitle;
+            if (metaEl) metaEl.textContent = this.activeRingingAlarm.body;
+            if (badgeEl) {
+                const bIdx = this.activeRingingAlarm.burst_index;
+                const bTot = this.activeRingingAlarm.total_bursts;
+                badgeEl.innerHTML = bIdx > 1
+                    ? `<i class="fa-solid fa-stopwatch"></i><span>RINGING · ALERT ${bIdx} OF ${bTot}</span>`
+                    : `<i class="fa-solid fa-stopwatch"></i><span>CALINDAR PHONE ALARM</span>`;
+            }
+
+            this.updateAlarmLiveClock();
+            modalEl.hidden = false;
+
+            if (isAlreadyRingingSame && this.alarmBeepInterval) {
+                return;
+            }
+
+            this.clearAlarmIntervalsOnly();
+            this.acquireAlarmWakeLock();
+            this.playAlarmBeepPattern();
+            this.alarmBeepInterval = setInterval(() => this.playAlarmBeepPattern(), 1600);
+
+            // Bind lock-screen OS MediaSession controls so user sees alarm title on lock screen & can tap Pause to stop!
+            if ('mediaSession' in navigator) {
+                try {
+                    navigator.mediaSession.metadata = new MediaMetadata({
+                        title: `⏰ ${cleanTitle}`,
+                        artist: 'Calindar Alarm — Tap Pause or Open to Stop',
+                        album: this.activeRingingAlarm.body,
+                    });
+                    navigator.mediaSession.playbackState = 'playing';
+                    navigator.mediaSession.setActionHandler('pause', () => this.handleStopRingingAlarm());
+                    navigator.mediaSession.setActionHandler('stop', () => this.handleStopRingingAlarm());
+                } catch {
+                    // ignore
+                }
+            }
+
+            if ('vibrate' in navigator) {
+                try {
+                    navigator.vibrate([650, 180, 650, 180, 850]);
+                } catch {
+                    // ignore
+                }
+                this.alarmVibrateInterval = setInterval(() => {
+                    try {
+                        navigator.vibrate([650, 180, 650, 180, 850]);
+                    } catch {
+                        // ignore
+                    }
+                }, 1900);
+            }
+
+            this.alarmClockInterval = setInterval(() => this.updateAlarmLiveClock(), 1000);
+
+            // Auto-silence continuous speaker ringing after 3 minutes if phone was left unattended
+            this.alarmAutoStopTimeout = setTimeout(() => {
+                this.clearAlarmIntervalsOnly();
+            }, 180000);
+
+            // Also surface OS banner if tab happens to be backgrounded when local timer hits
+            if (
+                document.visibilityState !== 'visible' &&
+                'Notification' in window &&
+                Notification.permission === 'granted' &&
+                localStorage.getItem('calindar_notif_muted') !== '1'
+            ) {
+                navigator.serviceWorker?.getRegistration('/').then((reg) => {
+                    reg?.active?.postMessage({
+                        type: 'SHOW_NOTIFICATION',
+                        title: `⏰ ${cleanTitle}`,
+                        event_title: cleanTitle,
+                        body: this.activeRingingAlarm?.body || '',
+                        tag: this.activeRingingAlarm?.tag || 'calindar-alarm',
+                        alarm_mode: true,
+                        alarm_key: alarmKey,
+                        dispatch_key: alarmKey,
+                        event_id: this.activeRingingAlarm?.event_id || null,
+                    });
+                }).catch(() => {});
+            }
+        }
+
+        clearAlarmIntervalsOnly() {
+            if (this.alarmBeepInterval) {
+                clearInterval(this.alarmBeepInterval);
+                this.alarmBeepInterval = null;
+            }
+            if (this.alarmVibrateInterval) {
+                clearInterval(this.alarmVibrateInterval);
+                this.alarmVibrateInterval = null;
+            }
+            if (this.alarmClockInterval) {
+                clearInterval(this.alarmClockInterval);
+                this.alarmClockInterval = null;
+            }
+            if (this.alarmAutoStopTimeout) {
+                clearTimeout(this.alarmAutoStopTimeout);
+                this.alarmAutoStopTimeout = null;
+            }
+            if (this.mediaAlarmEl && this.mediaAudioMode === 'ringing') {
+                this.mediaAlarmEl.pause();
+                this.mediaAudioMode = 'idle';
+            }
+            if ('mediaSession' in navigator) {
+                try {
+                    navigator.mediaSession.playbackState = 'none';
+                } catch {
+                    // ignore
+                }
+            }
+            if ('vibrate' in navigator) {
+                try {
+                    navigator.vibrate(0);
+                } catch {
+                    // ignore
+                }
+            }
+            this.releaseAlarmWakeLock();
+        }
+
+        stopAlarmRingingLoop() {
+            this.clearAlarmIntervalsOnly();
+            this.activeRingingAlarm = null;
+            const modalEl = document.getElementById('ringingAlarmModal');
+            if (modalEl) modalEl.hidden = true;
+            const hintBtn = document.getElementById('alarmTapAudioHint');
+            if (hintBtn) hintBtn.hidden = true;
+            if (this.user) {
+                this.syncLockedScreenAudioStandby();
+            }
+        }
+
+        async handleStopRingingAlarm() {
+            const current = this.activeRingingAlarm;
+            if (current && current.alarm_key) {
+                this.dismissedAlarmKeys.add(current.alarm_key);
+                this.markReminderFired(current.dispatch_key || current.alarm_key);
+                this.scheduledClientAlarms = this.scheduledClientAlarms.filter(
+                    x => x.payload.alarm_key !== current.alarm_key
+                );
+            }
+            this.stopAlarmRingingLoop();
+            if (!current) return;
+
+            const aKey = current.alarm_key;
+            this.clearSwAlarmState(aKey, current.tag);
+
+            if (aKey && !current.is_preview && navigator.onLine) {
+                this.api('/api/push/alarm-ack', {
+                    method: 'POST',
+                    body: {
+                        alarm_key: aKey,
+                        ack_token: current.ack_token || '',
+                        endpoint: this.pushEndpoint || '',
+                    },
+                }).catch(() => {});
+            }
+            this.toast('Alarm stopped', 'info');
+        }
+
+        async handleSnoozeRingingAlarm(minutes = 10) {
+            const current = this.activeRingingAlarm;
+            if (current && current.alarm_key) {
+                this.dismissedAlarmKeys.add(current.alarm_key);
+                this.markReminderFired(current.dispatch_key || current.alarm_key);
+                this.scheduledClientAlarms = this.scheduledClientAlarms.filter(
+                    x => x.payload.alarm_key !== current.alarm_key
+                );
+            }
+            this.stopAlarmRingingLoop();
+            if (!current) return;
+
+            const aKey = current.alarm_key;
+            this.clearSwAlarmState(aKey, current.tag);
+
+            let snoozeKey = `local-snooze-${Date.now()}`;
+            let snoozeAckToken = '';
+            if (!current.is_preview && navigator.onLine) {
+                try {
+                    const res = await this.api('/api/push/alarm-snooze', {
+                        method: 'POST',
+                        body: {
+                            alarm_key: aKey,
+                            ack_token: current.ack_token || '',
+                            endpoint: this.pushEndpoint || '',
+                            snooze_minutes: minutes,
+                            title: current.title,
+                            body: current.body,
+                            event_id: current.event_id,
+                        },
+                    });
+                    if (res && res.snooze_alarm_key) {
+                        snoozeKey = res.snooze_alarm_key;
+                        snoozeAckToken = res.ack_token || '';
+                    }
+                } catch {
+                    // hardware-clocked <audio> standby + local fallback timer below guarantee snooze still rings!
+                }
+            }
+
+            const snoozedPayload = {
+                alarm_mode: true,
+                alarm_key: snoozeKey,
+                ack_token: snoozeAckToken,
+                dispatch_key: snoozeKey,
+                event_id: current.event_id,
+                event_title: current.title,
+                title: `⏰ ${current.title}`,
+                body: `Snoozed ${minutes}m · ${current.body}`,
+                tag: `calindar-${snoozeKey}-b1`,
+                burst_index: 1,
+                total_bursts: 5,
+            };
+            this.queueClientLockedScreenAlarm(Date.now() + minutes * 60000, snoozedPayload);
+
+            const fallbackTimer = setTimeout(() => {
+                this.localSnoozeTimeouts.delete(snoozeKey);
+                this.checkScheduledClientAlarms();
+            }, minutes * 60000 + 250);
+            this.localSnoozeTimeouts.set(snoozeKey, fallbackTimer);
+
+            this.toast(
+                `Alarm snoozed for ${minutes} minutes — your phone will ring again even while locked.`,
+                'info',
+                `💤 Snoozed ${minutes}m`,
+                5500
+            );
         }
 
         // ---------------------------------------------------------------------
@@ -4554,7 +5436,29 @@
             const calendarId = Number(document.getElementById('importTargetCalSelect')?.value);
             const reminderMinutes = Number(document.getElementById('importReminderSelect')?.value ?? 30);
             const includeName = Boolean(document.getElementById('importIncludeNameCheck')?.checked);
+            const alarmMode = reminderMinutes >= 0 && Boolean(document.getElementById('importAlarmModeCheck')?.checked);
             const btn = document.getElementById('commitImportBtn');
+
+            this.unlockAudioOnUserGesture();
+            if (
+                reminderMinutes >= 0 &&
+                !this.pushSubscribedOnDevice &&
+                localStorage.getItem('calindar_notif_muted') !== '1' &&
+                !(this.isIosDevice() && !this.isStandaloneMode()) &&
+                ('Notification' in window) &&
+                Notification.permission !== 'denied'
+            ) {
+                if (Notification.permission === 'default') {
+                    try {
+                        await Notification.requestPermission();
+                    } catch {
+                        // ignore
+                    }
+                }
+                if (Notification.permission === 'granted') {
+                    this.enablePushOnThisDevice({ silentIfUnsupported: true }).catch(() => {});
+                }
+            }
 
             this.setImportError('');
             await this.runLocked('import_commit', btn, `Importing ${count} Shift${count === 1 ? '' : 's'}...`, async () => {
@@ -4566,6 +5470,7 @@
                             person_name: this.activePersonExtraction.person_name,
                             include_name_in_title: includeName,
                             reminder_minutes: reminderMinutes,
+                            alarm_mode: alarmMode,
                             category: 'schedule',
                             tz_offset_minutes: new Date().getTimezoneOffset(),
                             selected_entry_keys: [...this.selectedImportEntryKeys],
@@ -4601,6 +5506,24 @@
             document.getElementById('mobileBellBtn')?.addEventListener('click', () => this.openNotifModal());
             document.getElementById('notifModalToggleBtn')?.addEventListener('click', () => this.handleNotifModalToggle());
             document.getElementById('sendTestPushBtn')?.addEventListener('click', () => this.sendTestPush());
+            document.getElementById('sendTestAlarmBtn')?.addEventListener('click', () => this.sendTestRingingAlarm());
+            document.getElementById('previewAlarmNowBtn')?.addEventListener('click', () => this.previewLoudAlarmNow());
+            document.getElementById('eventPreviewAlarmSoundBtn')?.addEventListener('click', () => this.previewLoudAlarmNow());
+            document.getElementById('stopRingingAlarmBtn')?.addEventListener('click', (e) => {
+                e.stopPropagation();
+                this.handleStopRingingAlarm();
+            });
+            document.getElementById('snoozeAlarm5Btn')?.addEventListener('click', (e) => {
+                e.stopPropagation();
+                this.handleSnoozeRingingAlarm(5);
+            });
+            document.getElementById('snoozeAlarm10Btn')?.addEventListener('click', (e) => {
+                e.stopPropagation();
+                this.handleSnoozeRingingAlarm(10);
+            });
+            document.getElementById('alarmTapAudioHint')?.addEventListener('click', () => {
+                this.playAlarmBeepPattern();
+            });
             document.getElementById('pushPromptActionBtn')?.addEventListener('click', () => this.handlePushPromptAction());
             document.getElementById('pushPromptDismissBtn')?.addEventListener('click', () => {
                 sessionStorage.setItem('calindar_push_banner_dismissed', '1');
@@ -4785,6 +5708,7 @@
             document.getElementById('eventAllDayCheck')?.addEventListener('change', () => this.syncEventFormControls('allday'));
             document.getElementById('eventRecurrenceSelect')?.addEventListener('change', () => this.syncEventFormControls('recurrence'));
             document.getElementById('eventReminderSelect')?.addEventListener('change', () => this.updateReminderPreviewHint());
+            document.getElementById('eventAlarmModeCheck')?.addEventListener('change', () => this.updateReminderPreviewHint());
 
             document.getElementById('eventStartDate')?.addEventListener('change', () => {
                 this.syncEventFormControls('start');
@@ -4864,6 +5788,11 @@
             // Keyboard shortcuts
             document.addEventListener('keydown', (e) => {
                 if (e.key === 'Escape') {
+                    const alarmModal = document.getElementById('ringingAlarmModal');
+                    if (alarmModal && !alarmModal.hidden) {
+                        this.handleStopRingingAlarm();
+                        return;
+                    }
                     if (!document.getElementById('confirmModal').hidden) {
                         this.resolveConfirm(false);
                         return;
